@@ -1528,7 +1528,16 @@ function renderCards(){
       card('tyre', 'Tyres', tyreSub, S.tyre_status === 'Normal' ? 'ok' : 'warn', 'tyres') +
       card('bolt', 'Hybrid & 12V', battSub, S.volt12_status === 'critical' ? 'bad' : (S.volt12_status === 'ok' ? 'ok' : ''), 'batt') +
       '<div style="grid-column:span 2">' + card('fuel', 'Fuel', fuelCardSub + dynTxt, '', 'fuel') + '</div>';
+    const lt = S.last_trip;
+    const ltRow = lt
+      ? row('car', 'Last drive',
+            fmtDist(lt.km) + (lt.min >= 1 ? ' \u00b7 ' + lt.min + ' min' : '') +
+            (lt.kml != null ? ' \u00b7 ' + fmtEcon(lt.kml) +
+              (lt.vs_avg_pct != null ? ' (' + (lt.vs_avg_pct >= 0 ? '+' : '') + lt.vs_avg_pct + '%)' : '') : ''),
+            lt.vs_avg_pct != null ? (lt.vs_avg_pct >= 0 ? 'ok' : 'warn') : '', 'fuel')
+      : '';
     $('rowsHost').innerHTML = '<div class="rowcard">' +
+      ltRow +
       row('chart', 'Fuel economy', econSub, '', 'fuel') +
       row('car',   'Distance & trips', distSub, '', 'dist') +
       row('link',  'Alerts & service', svcSub, alertCount ? 'warn' : '', 'svc') +
@@ -3481,6 +3490,8 @@ function renderFuel(){
       '<div><b class="num">' + (f.fill_cost_est != null ? money(f.fill_cost_est) : '—') + '</b><span>Est. fill cost</span></div>' +
     '</div></div>' +
 
+    '<div id="hiWrap"></div>' +
+
     '<div class="sech" style="padding-left:0;padding-right:0"><span class="ov">Auto-detected refuels</span></div>' +
     '<div class="rowcard">' + (autoRows || '<div class="row"><span class="rl">No refuels detected yet<small>Logged automatically whenever fuel % jumps up by 10% or more.</small></span></div>') + '</div>' +
 
@@ -3520,6 +3531,166 @@ function renderFuel(){
     toast(r.ok ? 'Saved fuel settings' : (r.error || 'Failed'));
     if(r.ok){ await load(); renderFuel(); }
   };
+  loadHevInsights();
+}
+
+// ---- Toyota-style HEV insights: last drive card, fuel bar chart, records, A/C + speed ----
+const HI_STATE = {mode: 'trips', data: null, seq: 0};
+async function loadHevInsights(){
+  const mine = ++HI_STATE.seq;
+  let d;
+  try{ d = await api('api/hev-insights'); }catch(e){ return; }
+  if(mine !== HI_STATE.seq) return;
+  HI_STATE.data = d;
+  paintHevInsights();
+}
+function paintHevInsights(){
+  const wrap = $('hiWrap'); if(!wrap) return;
+  const d = HI_STATE.data || {};
+  const lt = d.last_trip;
+  const rec = d.records || {};
+  const eff = d.efficiency || {};
+  const ac = eff.ac || {};
+  const spdUnit = units().dist === 'mi' ? 'mph' : 'km/h';
+  const spdLabels = units().dist === 'mi'
+    ? {city: 'City (<19 ' + spdUnit + ')', mixed: 'Mixed (19–37 ' + spdUnit + ')', highway: 'Highway (>37 ' + spdUnit + ')'}
+    : {city: 'City (<30 ' + spdUnit + ')', mixed: 'Mixed (30–60 ' + spdUnit + ')', highway: 'Highway (>60 ' + spdUnit + ')'};
+
+  // 1. Last drive summary card
+  let lastHtml = '';
+  if(lt){
+    const badge = lt.is_best
+      ? '<span style="color:var(--acc-ink);font-weight:700">Personal best</span>'
+      : lt.vs_avg_pct != null
+        ? '<span style="color:' + (lt.vs_avg_pct >= 0 ? 'var(--acc-ink)' : 'var(--warn)') + ';font-weight:700">' +
+          (lt.vs_avg_pct >= 0 ? '+' : '') + lt.vs_avg_pct + '% vs avg</span>'
+        : (lt.kml_source === 'est' ? 'est. from tank %' : 'drive logged');
+    lastHtml =
+      '<div class="sech" style="padding-left:0;padding-right:0"><span class="ov">Last drive summary</span></div>' +
+      '<div class="panel"><div class="plbl">' + lt.day + ' · ' + lt.from + (lt.to !== lt.from ? '–' + lt.to : '') +
+        '<small class="plsub">' + badge + '</small></div>' +
+      '<div class="pval num">' + (lt.kml != null ? fmtEconVal(lt.kml) : fmtDist(lt.km)) +
+        '<span class="u">' + (lt.kml != null ? econUnit() : '') + '</span></div>' +
+      '<div class="stats">' +
+        '<div><b class="num">' + fmtDist(lt.km) + '</b><span>' + (lt.min ? lt.min + ' min' : 'Distance') + '</span></div>' +
+        '<div><b class="num">' + (lt.hv_min != null ? lt.hv_min + '–' + lt.hv_max + '%' : '—') + '</b><span>HV band</span></div>' +
+        '<div><b class="num">' + (lt.hv_regen_pct ? '+' + lt.hv_regen_pct + '%' : '—') + '</b><span>Recharged</span></div>' +
+        '<div><b class="num">' + (lt.ac_pct != null ? lt.ac_pct + '%' : '—') + '</b><span>A/C on</span></div>' +
+      '</div></div>';
+  }
+
+  // 2. Fuel economy bar chart
+  const chartHtml =
+    '<div class="sech" style="padding-left:0;padding-right:0"><span class="ov">Fuel economy history</span></div>' +
+    '<div class="panel"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">' +
+      '<span class="plbl" style="margin:0">' + econUnit() + '</span>' +
+      '<span class="seg" id="hiSeg">' +
+        [['trips', 'Trips'], ['daily', 'Daily'], ['monthly', 'Monthly']].map(o =>
+          '<button data-him="' + o[0] + '"' + (HI_STATE.mode === o[0] ? ' class="on"' : '') + '>' + o[1] + '</button>'
+        ).join('') +
+      '</span></div>' +
+    '<svg id="fchart" viewBox="0 0 340 184" role="img" aria-label="Fuel economy bar chart"></svg>' +
+    '<div class="elegend" id="fLegend"></div></div>';
+
+  // 3. Persistent Best & Average Records
+  const recHtml =
+    '<div class="sech" style="padding-left:0;padding-right:0"><span class="ov">Best &amp; average records</span></div>' +
+    '<div class="panel"><div class="stats" style="border-top:0;margin-top:0;padding-top:0">' +
+      '<div><b class="num">' + (rec.best_trip ? fmtEcon(rec.best_trip.kml) : '—') + '</b><span>Best trip</span></div>' +
+      '<div><b class="num">' + (rec.best_day ? fmtEcon(rec.best_day.kml) : '—') + '</b><span>Best day</span></div>' +
+      '<div><b class="num">' + (rec.best_tank ? fmtEcon(rec.best_tank.kml) : '—') + '</b><span>Best tank</span></div>' +
+      '<div><b class="num">' + (rec.longest_trip ? fmtDist(rec.longest_trip.km) : '—') + '</b><span>Longest</span></div>' +
+    '</div></div>';
+
+  // 4. A/C & Speed Insights
+  const acImpact = ac.impact_pct != null
+    ? 'A/C impact: ' + (ac.impact_pct >= 0 ? '+' : '') + ac.impact_pct + '% vs A/C off'
+    : 'A/C on vs off compares automatically once both are logged';
+  const effHtml =
+    '<div class="sech" style="padding-left:0;padding-right:0"><span class="ov">A/C &amp; speed insights</span></div>' +
+    '<div class="rowcard">' +
+      '<div class="row"><span class="rl">A/C on<small>' + ((ac.on && ac.on.trips) || 0) + ' trips · ' + fmtDist((ac.on && ac.on.km) || 0) + '</small></span>' +
+        '<span class="rv">' + (ac.on && ac.on.kml != null ? fmtEcon(ac.on.kml) : '—') + '</span></div>' +
+      '<div class="row"><span class="rl">A/C off<small>' + acImpact + '</small></span>' +
+        '<span class="rv">' + (ac.off && ac.off.kml != null ? fmtEcon(ac.off.kml) : '—') + '</span></div>' +
+      (eff.speed_bands || []).map(b =>
+        '<div class="row"><span class="rl">' + (spdLabels[b.band] || b.label) + '<small>' + b.trips + ' trips · ' + fmtDist(b.km) + '</small></span>' +
+          '<span class="rv">' + (b.kml != null ? fmtEcon(b.kml) : '—') + '</span></div>'
+      ).join('') +
+    '</div>';
+
+  wrap.innerHTML = lastHtml + chartHtml + recHtml + effHtml;
+  const seg = $('hiSeg');
+  if(seg) seg.querySelectorAll('[data-him]').forEach(b => b.onclick = () => {
+    HI_STATE.mode = b.dataset.him;
+    paintHevInsights();
+  });
+  drawFuelBars(((d.bars || {})[HI_STATE.mode]) || [], rec.all_time_kml);
+}
+
+function drawFuelBars(items, avgKml){
+  const svg = $('fchart'); if(!svg) return;
+  const leg = $('fLegend');
+  const W = 340, H = 184, L = 6, R = 6, T = 30, B = 30;
+  if(!items.length){
+    svg.innerHTML = '<text x="' + (W / 2) + '" y="' + (H / 2) + '" text-anchor="middle" ' +
+      'font-size="11.5" fill="var(--fnt)">Economy bars appear automatically after your first logged drive</text>';
+    if(leg) leg.innerHTML = '';
+    return;
+  }
+  const u = units().fuel;
+  const toVal = k => u === 'l100' ? (100 / k) : (u === 'mpg' ? k * 2.352145 : k);
+  const vals = items.map(it => toVal(it.kml));
+  const avgVal = (avgKml && avgKml > 0) ? toVal(avgKml) : null;
+  const bestKml = Math.max(...items.map(it => it.kml));
+  const top = Math.max(...vals, avgVal || 0) * 1.18;
+  const n = items.length;
+  const band = (W - L - R) / Math.max(n, 4);
+  const off = n < 4 ? ((W - L - R) - band * n) / 2 : 0;
+  const bw = Math.min(28, band * 0.56);
+  const cx = i => L + off + band * i + band / 2;
+  const y = v => H - B - (v / top) * (H - T - B);
+  const base = H - B;
+  let track = '', bars = '', labels = '', dates = '';
+  items.forEach((it, i) => {
+    const v = vals[i];
+    const x = cx(i) - bw / 2;
+    const yy = y(v);
+    const isBest = it.kml === bestKml;
+    track += '<rect class="etrack" x="' + x.toFixed(1) + '" y="' + (T + 4) + '" width="' + bw.toFixed(1) +
+      '" height="' + (base - T - 4).toFixed(1) + '" rx="' + (bw / 2.6).toFixed(1) + '"/>';
+    bars += '<rect class="ebar" x="' + x.toFixed(1) + '" y="' + yy.toFixed(1) + '" width="' + bw.toFixed(1) +
+      '" height="' + Math.max(3, base - yy).toFixed(1) + '" rx="' + (bw / 2.6).toFixed(1) + '"' +
+      (isBest ? '' : ' fill-opacity=".6"') + '><title>' + it.label + (it.sub ? ' · ' + it.sub : '') +
+      ' · ' + fmtEcon(it.kml) + '</title></rect>';
+    labels += '<text class="eval" x="' + cx(i).toFixed(1) + '" y="' + (yy - 7).toFixed(1) +
+      '" text-anchor="middle">' + v.toFixed(1) + '</text>';
+    dates += '<text class="eday" x="' + cx(i).toFixed(1) + '" y="' + (H - 10) +
+      '" text-anchor="middle">' + it.label + '</text>';
+  });
+  let al = '';
+  if(avgVal != null){
+    const ay = y(avgVal);
+    al = '<line class="ewltp" x1="' + L + '" y1="' + ay.toFixed(1) + '" x2="' + (W - R) + '" y2="' + ay.toFixed(1) + '"/>' +
+      '<text class="ewlbl" x="' + (W - R) + '" y="' + (ay - 6).toFixed(1) + '" text-anchor="end">Avg ' +
+      avgVal.toFixed(1) + '</text>';
+  }
+  svg.innerHTML = track + al + bars + labels +
+    '<line class="ebase" x1="' + L + '" y1="' + base + '" x2="' + (W - R) + '" y2="' + base + '"/>' +
+    dates;
+  if(leg){
+    leg.innerHTML = '<span><i class="sw"></i>' + econUnit() + ' (solid = best)</span>' +
+      (avgVal != null ? '<span><i class="sw d"></i>Avg ' + fmtEcon(avgKml) + '</span>' : '');
+  }
+  if(!REDUCED()){
+    svg.querySelectorAll('.ebar').forEach((b, i) => {
+      const h = +b.getAttribute('height'), yy = +b.getAttribute('y');
+      b.style.transformOrigin = '0px ' + (yy + h) + 'px';
+      b.style.transformBox = 'view-box';
+      b.animate([{transform: 'scaleY(0)'}, {transform: 'scaleY(1)'}],
+                {duration: 480, delay: 40 + i * 45, easing: 'cubic-bezier(.16,1,.3,1)', fill: 'backwards'});
+    });
+  }
 }
 
 // ---- Alerts & Service page (hidden HTTPS read-only metadata + local maintenance reminder) ----

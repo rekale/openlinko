@@ -660,6 +660,189 @@ def hv_history(rng="24h", t0=None, t1=None):
         })
     return {"range": label, "points": pts, "stats": _hv_cycling(win), "trips": trips_out}
 
+def _hev_insights_from_data(data, tank_l, resync_skip=True):
+    """Pure local Toyota-style HEV insights: last_trip card, persistent records (best trip/day/tank,
+    longest drive), fuel economy bars (trips/daily/monthly), and A/C + speed band comparisons."""
+    empty_eff = {
+        "ac": {"on": {"trips": 0, "km": 0, "kml": None},
+               "off": {"trips": 0, "km": 0, "kml": None},
+               "impact_pct": None},
+        "speed_bands": [
+            {"band": "city", "label": "City", "trips": 0, "km": 0, "kml": None},
+            {"band": "mixed", "label": "Mixed", "trips": 0, "km": 0, "kml": None},
+            {"band": "highway", "label": "Highway", "trips": 0, "km": 0, "kml": None},
+        ],
+    }
+    empty = {
+        "last_trip": None,
+        "records": {"all_time_kml": None, "best_trip": None, "best_day": None,
+                    "best_tank": None, "longest_trip": None, "total_trips": 0},
+        "bars": {"trips": [], "daily": [], "monthly": []},
+        "efficiency": empty_eff,
+    }
+    if not data:
+        return empty
+
+    # 1. All-time fuel/day/month/tank accumulation (auto-segmented on >= +10% refuel jumps)
+    tel_km = tel_lit = 0.0
+    day_acc = {}    # YYYY-MM-DD -> [km, lit]
+    mon_acc = {}    # YYYY-MM    -> [km, lit]
+    tank_spans = []
+    cur_km = cur_lit = 0.0
+    for (_t0, _dt0, d0), (t1, dt1, d1) in zip(data, data[1:]):
+        f0, f1 = d0.get("fuel_pct"), d1.get("fuel_pct")
+        if f0 is not None and f1 is not None and f1 - f0 >= 10:
+            if cur_km >= 100 and cur_lit >= 10.0 and 6.0 <= (cur_km / cur_lit) <= 35.0:
+                tank_spans.append({"km": round(cur_km), "liters": round(cur_lit, 1),
+                                   "kml": round(cur_km / cur_lit, 2), "until": dt1[:10]})
+            cur_km = cur_lit = 0.0
+            continue
+        o0, o1 = d0.get("odometer"), d1.get("odometer")
+        if o0 is None or o1 is None or o1 <= o0 or (o1 - o0) > 1500:
+            continue
+        dkm = o1 - o0
+        if f0 is not None and f1 is not None and f0 > f1:
+            dl = (f0 - f1) / 100.0 * tank_l
+            if dl > 0 and 6.0 <= (dkm / dl) <= 35.0:
+                tel_km += dkm
+                tel_lit += dl
+                cur_km += dkm
+                cur_lit += dl
+                dk = time.strftime("%Y-%m-%d", time.localtime(t1))
+                mk = dk[:7]
+                da = day_acc.setdefault(dk, [0.0, 0.0]); da[0] += dkm; da[1] += dl
+                ma = mon_acc.setdefault(mk, [0.0, 0.0]); ma[0] += dkm; ma[1] += dl
+    if cur_km >= 100 and cur_lit >= 10.0 and 6.0 <= (cur_km / cur_lit) <= 35.0:
+        tank_spans.append({"km": round(cur_km), "liters": round(cur_lit, 1),
+                           "kml": round(cur_km / cur_lit, 2), "until": data[-1][1][:10]})
+
+    all_time_kml = round(tel_km / tel_lit, 2) if (tel_km >= 5 and tel_lit >= 0.5) else None
+
+    # 2. Annotate outings with economy, HV cycling, and A/C ratio
+    outs = _annotate_trips_fuel(fold_outings(build_trips(data, resync_skip)), data, tank_l)
+    enriched = []
+    for o in outs:
+        seg = [(ts, d) for ts, _dt, d in data if (o["start_ts"] - 120) <= ts <= (o["end_ts"] + 120)]
+        hv_rows = [(ts, d.get("battery"), d.get("odometer")) for ts, d in seg if d.get("battery") is not None]
+        hv = _hv_cycling(hv_rows)
+        ac_vals = [bool(d.get("ac_on")) for _ts, d in seg if d.get("ac_on") is not None]
+        ac_pct = round(100 * sum(ac_vals) / len(ac_vals)) if ac_vals else None
+        enriched.append({
+            **o,
+            "ac_pct": ac_pct,
+            "hv_min": hv["min"], "hv_max": hv["max"],
+            "hv_used_pct": hv["used_pct"], "hv_regen_pct": hv["regen_pct"],
+        })
+
+    # Fallback all_time_kml from trip-level weighted average if tank-% pairs haven't crossed yet
+    trips_with_kml = [t for t in enriched if t.get("kml") and (t.get("km") or 0) > 0]
+    if all_time_kml is None and trips_with_kml:
+        tot_t_km = sum(t["km"] for t in trips_with_kml)
+        tot_t_l = sum(t["km"] / t["kml"] for t in trips_with_kml)
+        if tot_t_l > 0:
+            all_time_kml = round(tot_t_km / tot_t_l, 2)
+
+    # 3. Records
+    best_trip_obj = max(trips_with_kml, key=lambda t: t["kml"]) if trips_with_kml else None
+    best_trip = ({"kml": best_trip_obj["kml"], "km": best_trip_obj["km"], "day": best_trip_obj["day"]}
+                 if best_trip_obj else None)
+    longest_obj = max(enriched, key=lambda t: t["km"]) if enriched else None
+    longest_trip = ({"km": longest_obj["km"], "day": longest_obj["day"]} if longest_obj else None)
+
+    daily_bars = []
+    for dk in sorted(day_acc.keys()):
+        dkm, dl = day_acc[dk]
+        if dl >= 0.5 and dkm >= 5:
+            daily_bars.append({"label": dk[5:], "day": dk, "kml": round(dkm / dl, 1), "km": round(dkm)})
+    best_day_obj = max(daily_bars, key=lambda x: x["kml"]) if daily_bars else None
+    best_day = ({"kml": best_day_obj["kml"], "km": best_day_obj["km"], "day": best_day_obj["day"]}
+                if best_day_obj else None)
+
+    best_tank = max(tank_spans, key=lambda x: x["kml"]) if tank_spans else None
+
+    monthly_bars = []
+    for mk in sorted(mon_acc.keys()):
+        mkm, ml = mon_acc[mk]
+        if ml >= 0.5 and mkm >= 5:
+            monthly_bars.append({"label": mk, "kml": round(mkm / ml, 1), "km": round(mkm)})
+
+    trip_bars = [{
+        "label": time.strftime("%d/%m", time.localtime(t["start_ts"])),
+        "sub": f"{t['from']} · {t['km']} km",
+        "kml": t["kml"], "km": t["km"],
+    } for t in trips_with_kml[-10:]]
+
+    # 4. Last drive summary card
+    last_trip = None
+    if enriched:
+        lt = enriched[-1]
+        vs_avg = (round((lt["kml"] - all_time_kml) / all_time_kml * 100)
+                  if (lt.get("kml") and all_time_kml and all_time_kml > 0) else None)
+        last_trip = {
+            "day": lt["day"], "from": lt["from"], "to": lt["to"],
+            "start_ts": lt["start_ts"], "end_ts": lt["end_ts"],
+            "km": lt["km"], "min": lt["min"], "avg_kmh": lt.get("avg_kmh"),
+            "kml": lt.get("kml"), "kml_source": lt.get("kml_source"),
+            "vs_avg_pct": vs_avg,
+            "is_best": bool(best_trip_obj and lt["start_ts"] == best_trip_obj["start_ts"] and lt.get("kml")),
+            "ac_pct": lt.get("ac_pct"),
+            "hv_min": lt.get("hv_min"), "hv_max": lt.get("hv_max"),
+            "hv_used_pct": lt.get("hv_used_pct"), "hv_regen_pct": lt.get("hv_regen_pct"),
+        }
+
+    # 5. A/C on vs off & Speed band economy
+    def _bucket(items):
+        if not items:
+            return {"trips": 0, "km": 0, "kml": None}
+        tk = sum(x["km"] for x in items)
+        tl = sum(x["km"] / x["kml"] for x in items)
+        return {"trips": len(items), "km": round(tk), "kml": round(tk / tl, 1) if tl > 0 else None}
+
+    ac_on = [t for t in trips_with_kml if t.get("ac_pct") is not None and t["ac_pct"] >= 50]
+    ac_off = [t for t in trips_with_kml if t.get("ac_pct") is not None and t["ac_pct"] < 50]
+    b_on, b_off = _bucket(ac_on), _bucket(ac_off)
+    impact = (round((b_on["kml"] - b_off["kml"]) / b_off["kml"] * 100)
+              if (b_on["kml"] and b_off["kml"]) else None)
+
+    b_city = _bucket([t for t in trips_with_kml if (t.get("avg_kmh") or 0) > 0 and t["avg_kmh"] < 30])
+    b_mix = _bucket([t for t in trips_with_kml if 30 <= (t.get("avg_kmh") or 0) <= 60])
+    b_hwy = _bucket([t for t in trips_with_kml if (t.get("avg_kmh") or 0) > 60])
+
+    return {
+        "last_trip": last_trip,
+        "records": {
+            "all_time_kml": all_time_kml,
+            "best_trip": best_trip,
+            "best_day": best_day,
+            "best_tank": best_tank,
+            "longest_trip": longest_trip,
+            "total_trips": len(enriched),
+        },
+        "bars": {
+            "trips": trip_bars,
+            "daily": daily_bars[-10:],
+            "monthly": monthly_bars[-12:],
+        },
+        "efficiency": {
+            "ac": {"on": b_on, "off": b_off, "impact_pct": impact},
+            "speed_bands": [
+                {"band": "city", "label": "City", **b_city},
+                {"band": "mixed", "label": "Mixed", **b_mix},
+                {"band": "highway", "label": "Highway", **b_hwy},
+            ],
+        },
+    }
+
+def hev_insights():
+    if DEMO or not os.path.exists(DB):
+        return _hev_insights_from_data([], _tank_liters(), _resync_skip())
+    conn = db_connect()
+    try:
+        data = telemetry(conn)
+    finally:
+        conn.close()
+    return _hev_insights_from_data(data, _tank_liters(), _resync_skip())
+
 def control_caps():
     """What THIS car can be told to do, straight from CarLinko's vehicleControlConfig -- so the
     Control tab only renders buttons the car actually supports."""
@@ -2132,6 +2315,9 @@ def _summary():
         out["hv_stats"] = hv_stats
         out["trips"] = _annotate_trips_fuel(out.get("trips") or [], data, out["tank_liters"])
         out["outings"] = _annotate_trips_fuel(out.get("outings") or [], data, out["tank_liters"])
+        # Lightweight last_trip summary for Home (no extra request needed)
+        _hi = _hev_insights_from_data(data, out["tank_liters"], resync_skip)
+        out["last_trip"] = _hi.get("last_trip")
         # Suppress EV-only blocks that are misleading on a non-plug-in HEV
         out["battery_care"] = None
         out["charging"] = None
@@ -3039,6 +3225,11 @@ class H(BaseHTTPRequestHandler):
             except ValueError:
                 self._send(400, b'{"error":"from/to must be unix seconds"}', "application/json"); return
             self._send(200, json.dumps(hv_history(rng, t0, t1)).encode(), "application/json")
+            return
+        if path == "/api/hev-insights":
+            if not self._authed():
+                self._send(401, b'{"error":"auth"}', "application/json"); return
+            self._send(200, json.dumps(hev_insights()).encode(), "application/json")
             return
         if path == "/api/refuels":
             if not self._authed():
