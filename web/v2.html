@@ -2199,6 +2199,15 @@ function renderBatt(){
         '<div><b class="num">' + hs.avg + '%</b><span>Average</span></div>' +
         '<div><b class="num">' + hs.max + '%</b><span>' + (hs.window_days ? '7-day high' : 'All-time high') + '</span></div>' +
       '</div>' : '') + '</div>' +
+      '<div class="sech" style="padding-left:0;padding-right:0"><span class="ov">HV battery timeline</span></div>' +
+      '<div class="panel" id="hvPanel"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">' +
+        '<span class="plbl" id="hvLbl" style="margin:0">Loading…</span>' +
+        '<span class="seg" id="hvSeg"><button data-hvr="24h" class="on">24h</button><button data-hvr="7d">7d</button></span>' +
+      '</div>' +
+      '<svg id="hvchart" viewBox="0 0 340 168" role="img" aria-label="HV traction battery state of charge timeline"></svg>' +
+      '<div class="stats" id="hvStats"></div>' +
+      '</div>' +
+      '<div id="hvTripsWrap"></div>' +
       '<div class="sech" style="padding-left:0;padding-right:0"><span class="ov">12V auxiliary</span></div>' +
       '<div class="panel"><div class="plbl">' + (S.volt12 != null && S.volt12 >= 13.2 ?
         'Voltage now &middot; topped up by the hybrid system' : 'Voltage now') + '</div>' +
@@ -2218,6 +2227,7 @@ function renderBatt(){
         '<div class="row"><span class="rl">' + r[0] + '</span><span class="rv">' + r[1] + '</span></div>').join('') +
       '</div>';
     drawV12(S.volt12_hist || []);
+    loadHvHistory(HV_STATE.range, HV_STATE.trip);
     return;
   }
   const rows = [];
@@ -2316,6 +2326,129 @@ function hdots(pts, pk){
   g += '<text x="' + L + '" y="' + (H - 5) + '" font-size="9.5" fill="var(--fnt)">' + fmtD(pts[0].d) + '</text>' +
     '<text x="' + (W - R) + '" y="' + (H - 5) + '" text-anchor="end" font-size="9.5" fill="var(--fnt)">kWh per full battery</text>';
   return '<svg class="hchart" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="kWh per full battery, each long charge">' + g + '</svg>';
+}
+
+// ---- HV battery SoC timeline + hybrid cycling (24h | 7d | per-trip zoom) ----
+const HV_STATE = {range: '24h', trip: null, seq: 0};
+async function loadHvHistory(rng, trip){
+  HV_STATE.range = rng || '24h';
+  HV_STATE.trip = trip || null;
+  const mine = ++HV_STATE.seq;
+  const seg = $('hvSeg');
+  if(seg){
+    seg.innerHTML = trip
+      ? '<button data-hvr="24h" class="on">Back to 24h</button>'
+      : '<button data-hvr="24h"' + (HV_STATE.range === '24h' ? ' class="on"' : '') + '>24h</button>' +
+        '<button data-hvr="7d"' + (HV_STATE.range === '7d' ? ' class="on"' : '') + '>7d</button>';
+    seg.querySelectorAll('[data-hvr]').forEach(b => b.onclick = () => loadHvHistory(b.dataset.hvr, null));
+  }
+  const url = trip
+    ? 'api/hv-history?from=' + trip.start_ts + '&to=' + trip.end_ts
+    : 'api/hv-history?range=' + HV_STATE.range;
+  let d;
+  try{ d = await api(url); }catch(e){ return; }
+  if(mine !== HV_STATE.seq) return;
+  const lbl = $('hvLbl');
+  if(lbl){
+    lbl.textContent = trip
+      ? (trip.day + ' · ' + trip.from + '–' + trip.to)
+      : (HV_STATE.range === '7d' ? 'Past 7 days' : 'Past 24 hours');
+  }
+  const st = d.stats || {};
+  const statsEl = $('hvStats');
+  if(statsEl){
+    statsEl.innerHTML =
+      '<div><b class="num">' + (st.min != null ? st.min + '–' + st.max + '%' : '—') + '</b><span>Low–high</span></div>' +
+      '<div><b class="num">' + (st.samples > 1 ? '−' + st.used_pct + '%' : '—') + '</b><span>Used</span></div>' +
+      '<div><b class="num">' + (st.samples > 1 ? '+' + st.regen_pct + '%' : '—') + '</b><span>Recharged</span></div>' +
+      '<div><b class="num">' + (st.samples > 1 ? '~' + st.used_kwh.toFixed(2) : '—') + '</b><span>kWh cycled</span></div>';
+  }
+  drawHvCurve(d.points || [], st);
+  const tw = $('hvTripsWrap');
+  if(tw){
+    const trips = d.trips || [];
+    if(!trips.length){
+      tw.innerHTML = '';
+    } else {
+      tw.innerHTML =
+        '<div class="sech" style="padding-left:0;padding-right:0"><span class="ov">Recent drives · tap to inspect HV curve</span></div>' +
+        '<div class="rowcard">' + trips.map((t, i) => {
+          const active = trip && trip.start_ts === t.start_ts && trip.end_ts === t.end_ts;
+          const rngTxt = (t.min_soc != null && t.max_soc != null) ? (t.min_soc + '–' + t.max_soc + '%') : '—';
+          const cycTxt = (t.used_pct || t.regen_pct) ? (' · −' + t.used_pct + '/+' + t.regen_pct + '%') : '';
+          return '<button class="row" data-hvt="' + i + '"' + (active ? ' style="background:var(--card-2)"' : '') + '>' +
+            '<span class="rl">' + t.day + ' · ' + t.from + (t.to !== t.from ? '–' + t.to : '') +
+            '<small>' + fmtDist(t.km) + (t.min >= 1 ? ' · ' + t.min + ' min' : '') + cycTxt + '</small></span>' +
+            '<span class="rv">' + rngTxt + '</span>' + CHEV + '</button>';
+        }).join('') + '</div>';
+      tw.querySelectorAll('[data-hvt]').forEach(b => b.onclick = () => {
+        const t = trips[Number(b.dataset.hvt)];
+        if(t) loadHvHistory('trip', t);
+      });
+    }
+  }
+}
+
+function drawHvCurve(pts, st){
+  const svg = $('hvchart'); if(!svg) return;
+  const W = 340, H = 168, L = 34, R = 14, T = 12, B = 24;
+  if(pts.length < 2){
+    const msg = pts.length === 1
+      ? '1 snapshot recorded (' + pts[0].soc + '%) — curve appears after driving frames'
+      : 'No HV snapshots in this window yet';
+    svg.innerHTML = '<text x="' + (W / 2) + '" y="' + (H / 2) + '" text-anchor="middle" ' +
+      'font-size="11.5" fill="var(--fnt)">' + msg + '</text>';
+    return;
+  }
+  const vals = pts.map(p => p.soc);
+  const lo = Math.max(0, Math.floor((Math.min(...vals) - 8) / 10) * 10);
+  const hi = Math.min(100, Math.ceil((Math.max(...vals) + 8) / 10) * 10);
+  const span = Math.max(10, hi - lo);
+  const t0 = pts[0].ts, t1 = pts[pts.length - 1].ts;
+  const tSpan = Math.max(1, t1 - t0);
+  const X = ts => L + ((ts - t0) / tSpan) * (W - L - R);
+  const Y = v => T + (1 - (Math.min(hi, Math.max(lo, v)) - lo) / span) * (H - T - B);
+  const band = (a, b, c) => {
+    const ya = Math.max(lo, a), yb = Math.min(hi, b);
+    if(yb <= ya) return '';
+    return '<rect x="' + L + '" y="' + Y(yb).toFixed(1) + '" width="' + (W - L - R) +
+      '" height="' + (Y(ya) - Y(yb)).toFixed(1) + '" fill="' + c + '" opacity=".08"/>';
+  };
+  let g = band(0, 25, 'var(--warn)') + band(25, 80, 'var(--acc)') + band(80, 100, 'var(--blue)');
+  [lo, Math.round((lo + hi) / 2), hi].forEach(v => {
+    const y = Y(v).toFixed(1);
+    g += '<line x1="' + L + '" y1="' + y + '" x2="' + (W - R) + '" y2="' + y +
+      '" stroke="var(--hair)" stroke-width="1"/>' +
+      '<text x="' + (L - 6) + '" y="' + (+y + 3).toFixed(1) + '" text-anchor="end" font-size="9.5" fill="var(--fnt)">' +
+      v + '%</text>';
+  });
+  // Break polyline across parked gaps > 30 min so overnight stops never draw fake ramps
+  let seg = [];
+  const flush = () => {
+    if(seg.length > 1)
+      g += '<polyline points="' + seg.join(' ') + '" fill="none" stroke="var(--acc)" stroke-width="2" ' +
+        'stroke-linejoin="round" stroke-linecap="round"/>';
+    seg = [];
+  };
+  pts.forEach(p => {
+    if(p.gap) flush();
+    seg.push(X(p.ts).toFixed(1) + ',' + Y(p.soc).toFixed(1));
+  });
+  flush();
+  // Highlight min, max, and latest points
+  let minP = pts[0], maxP = pts[0];
+  pts.forEach(p => { if(p.soc < minP.soc) minP = p; if(p.soc > maxP.soc) maxP = p; });
+  const lastP = pts[pts.length - 1];
+  [minP, maxP].forEach(p => {
+    g += '<circle cx="' + X(p.ts).toFixed(1) + '" cy="' + Y(p.soc).toFixed(1) + '" r="3" fill="var(--ink)" fill-opacity=".65">' +
+      '<title>' + p.t + ' · ' + p.soc + '%</title></circle>';
+  });
+  g += '<circle cx="' + X(lastP.ts).toFixed(1) + '" cy="' + Y(lastP.soc).toFixed(1) + '" r="3.5" fill="var(--acc)">' +
+    '<title>' + lastP.t + ' · ' + lastP.soc + '%</title></circle>';
+  g += '<text x="' + L + '" y="' + (H - 6) + '" font-size="9.5" fill="var(--fnt)">' + pts[0].t + '</text>' +
+    '<text x="' + (W - R) + '" y="' + (H - 6) + '" text-anchor="end" font-size="9.5" fill="var(--fnt)">' + lastP.t + '</text>';
+  svg.innerHTML = g;
+  drawIn(svg);
 }
 
 // 12V: one point per day = the sleeping (resting) voltage, over coloured zones so the reading

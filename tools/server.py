@@ -549,6 +549,117 @@ def _annotate_trips_fuel(trips, data, tank_liters):
                 t["kml_source"] = "est"
     return trips
 
+def _hv_cycling(rows):
+    """Compute HV SoC stats (min/max/avg/used_pct/regen_pct/kwh/cycles/km) over (ts, soc, odo) rows.
+    Pairs across > MAX_PAIR_GAP (30 min) or > MAX_SOC_DROP (25% glitch) are excluded."""
+    if not rows:
+        return {"samples": 0, "min": None, "max": None, "avg": None,
+                "start": None, "end": None, "used_pct": 0, "regen_pct": 0,
+                "used_kwh": 0.0, "regen_kwh": 0.0, "cycles": 0.0, "km": 0, "dur_min": 0}
+    socs = [r[1] for r in rows]
+    used = regen = 0
+    km = 0
+    for (t0, b0, o0), (t1, b1, o1) in zip(rows, rows[1:]):
+        if t1 - t0 > MAX_PAIR_GAP:
+            continue
+        delta = b1 - b0
+        if abs(delta) <= MAX_SOC_DROP:
+            if delta < 0:
+                used += -delta
+            elif delta > 0:
+                regen += delta
+        if o0 is not None and o1 is not None and 0 < (o1 - o0) <= 500:
+            km += (o1 - o0)
+    try:
+        cap = float(_creds().get("battery_kwh") or CAP_KWH)
+    except Exception:
+        cap = CAP_KWH
+    dur_min = round(max(0, rows[-1][0] - rows[0][0]) / 60)
+    return {
+        "samples": len(rows),
+        "min": min(socs), "max": max(socs),
+        "avg": round(sum(socs) / len(socs)),
+        "start": socs[0], "end": socs[-1],
+        "used_pct": int(used), "regen_pct": int(regen),
+        "used_kwh": round(used / 100.0 * cap, 2),
+        "regen_kwh": round(regen / 100.0 * cap, 2),
+        "cycles": round(used / 100.0, 2),
+        "km": int(km),
+        "dur_min": dur_min,
+    }
+
+def _hv_thin(pts, max_pts=240):
+    """Peak-preserving thinning: keep endpoints, gap boundaries, local min/max, and even samples."""
+    n = len(pts)
+    if n <= max_pts:
+        return pts
+    keep = {0, n - 1}
+    for i in range(1, n - 1):
+        p0, p1, p2 = pts[i - 1], pts[i], pts[i + 1]
+        if p1["gap"] or p2["gap"]:
+            keep.add(i)
+        elif (p1["soc"] < p0["soc"] and p1["soc"] <= p2["soc"]) or \
+             (p1["soc"] <= p0["soc"] and p1["soc"] < p2["soc"]) or \
+             (p1["soc"] > p0["soc"] and p1["soc"] >= p2["soc"]) or \
+             (p1["soc"] >= p0["soc"] and p1["soc"] > p2["soc"]):
+            keep.add(i)
+    if len(keep) < max_pts:
+        step = (n - 1) / float(max_pts - 1)
+        for j in range(max_pts):
+            keep.add(round(j * step))
+    idxs = sorted(keep)
+    if len(idxs) > max_pts:
+        step = (len(idxs) - 1) / float(max_pts - 1)
+        idxs = sorted({idxs[round(j * step)] for j in range(max_pts)})
+    return [pts[i] for i in idxs]
+
+def hv_history(rng="24h", t0=None, t1=None):
+    """Local-only HV traction battery SoC timeline and per-drive cycling summary."""
+    now = int(time.time())
+    custom = (t0 is not None and t1 is not None)
+    if custom:
+        lo, hi = max(0, int(t0) - 120), int(t1) + 120
+        label = "trip"
+    else:
+        rng = "7d" if str(rng).lower() == "7d" else "24h"
+        lo, hi = now - (7 * 86400 if rng == "7d" else 86400), now + 60
+        label = rng
+    if not os.path.exists(DB):
+        return {"range": label, "points": [], "stats": _hv_cycling([]), "trips": []}
+    conn = db_connect()
+    try:
+        data = telemetry(conn)
+    finally:
+        conn.close()
+    win = [(ts, d.get("battery"), d.get("odometer")) for ts, _dt, d in data
+           if lo <= ts <= hi and d.get("battery") is not None]
+    fmt = "%d %b %H:%M" if label == "7d" else "%H:%M"
+    pts = []
+    prev_ts = None
+    for ts, soc, odo in win:
+        gap = (prev_ts is not None and ts - prev_ts > MAX_PAIR_GAP)
+        pts.append({"ts": ts, "t": time.strftime(fmt, time.localtime(ts)),
+                    "soc": soc, "odo": odo, "gap": gap})
+        prev_ts = ts
+    pts = _hv_thin(pts, 240)
+    # Build recent drives list (always from full local history so tapping works from any view)
+    resync_skip = _resync_skip()
+    outs = fold_outings(build_trips(data, resync_skip))[::-1][:10]
+    trips_out = []
+    for o in outs:
+        seg = [(ts, d.get("battery"), d.get("odometer")) for ts, _dt, d in data
+               if (o["start_ts"] - 120) <= ts <= (o["end_ts"] + 120) and d.get("battery") is not None]
+        st = _hv_cycling(seg)
+        trips_out.append({
+            "start_ts": o["start_ts"], "end_ts": o["end_ts"],
+            "day": o["day"], "from": o["from"], "to": o["to"],
+            "km": o["km"], "min": o["min"],
+            "min_soc": st["min"], "max_soc": st["max"], "avg_soc": st["avg"],
+            "used_pct": st["used_pct"], "regen_pct": st["regen_pct"],
+            "used_kwh": st["used_kwh"], "regen_kwh": st["regen_kwh"],
+        })
+    return {"range": label, "points": pts, "stats": _hv_cycling(win), "trips": trips_out}
+
 def control_caps():
     """What THIS car can be told to do, straight from CarLinko's vehicleControlConfig -- so the
     Control tab only renders buttons the car actually supports."""
@@ -2912,6 +3023,22 @@ class H(BaseHTTPRequestHandler):
             if "error" not in plan:
                 _trip_cache["trip:" + qs] = (time.time(), plan)
             self._send(200, json.dumps(plan).encode(), "application/json")
+            return
+        if path == "/api/hv-history":
+            if not self._authed():
+                self._send(401, b'{"error":"auth"}', "application/json"); return
+            if DEMO:
+                self._send(200, json.dumps({"range": "24h", "points": [], "stats": _hv_cycling([]), "trips": []}).encode(),
+                           "application/json"); return
+            q = urllib.parse.parse_qs(self.path.partition("?")[2])
+            rng = (q.get("range") or ["24h"])[0]
+            t0_s, t1_s = (q.get("from") or [None])[0], (q.get("to") or [None])[0]
+            try:
+                t0 = int(t0_s) if t0_s is not None else None
+                t1 = int(t1_s) if t1_s is not None else None
+            except ValueError:
+                self._send(400, b'{"error":"from/to must be unix seconds"}', "application/json"); return
+            self._send(200, json.dumps(hv_history(rng, t0, t1)).encode(), "application/json")
             return
         if path == "/api/refuels":
             if not self._authed():
