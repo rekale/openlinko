@@ -876,7 +876,7 @@ MOTION: one ease token, 140/220/320ms, transform and opacity only, prefers-reduc
       </div>
       <button class="rf" id="hRefresh" aria-label="Refresh"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 9.5a8 8 0 0113.3-2.7L20.5 9.5"/><path d="M20.5 4.5v5h-5"/><path d="M19.5 14.5a8 8 0 01-13.3 2.7L3.5 14.5"/><path d="M3.5 19.5v-5h5"/></svg></button>
     </div>
-    <div class="hrange"><b class="num" id="hRange"><i class="sk sk-range"></i></b><u>km</u></div>
+    <div class="hrange"><b class="num" id="hRange"><i class="sk sk-range"></i></b><u id="hRangeUnit">km</u></div>
     <div class="bars" id="hBars"><i class="sk sk-bar"></i></div>
     <div class="carwrap" id="carWrap">
       <img class="hcar" id="hCar" src="car-generic.svg" alt="Your car" width="330" height="212">
@@ -914,7 +914,7 @@ MOTION: one ease token, 140/220/320ms, transform and opacity only, prefers-reduc
     <div class="vveh">
       <div class="vm" id="aModel">&mdash;</div>
       <button class="ve" id="aEye" aria-label="Show or hide VIN"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12S6.5 5.5 12 5.5 21.5 12 21.5 12 17.5 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></svg></button>
-      <div class="vo"><span class="num" id="aOdo">&mdash;</span> <u>km total</u></div>
+      <div class="vo"><span class="num" id="aOdo">&mdash;</span> <u id="aOdoUnit">km total</u></div>
       <div class="vv" id="aVin">&mdash;</div>
       <img id="aCar" src="car-generic.svg" alt="">
     </div>
@@ -1223,9 +1223,49 @@ async function fire(op, btn){        // resolves true when the car reported doin
 // ---- hero ----
 function isHEV(){ return !!(S && S.hev); }
 function isRO(){ return !!(S && S.read_only); }
+// ---- centralized display unit helpers (single source of truth across V2) ----
+function units(){
+  const u = (S && S.units) || {};
+  return {fuel: u.fuel || 'kml', tyre: u.tyre || (S && S.tyre_unit) || 'psi', dist: u.dist || 'km', temp: u.temp || 'c'};
+}
+function distUnit(){ return units().dist === 'mi' ? 'mi' : 'km'; }
+function distVal(km, dec){
+  if(km == null) return null;
+  const v = units().dist === 'mi' ? km * 0.621371 : km;
+  return dec ? Number(v.toFixed(dec)) : Math.round(v);
+}
+function fmtDist(km, dec){
+  const v = distVal(km, dec);
+  return v == null ? '—' : v.toLocaleString() + ' ' + distUnit();
+}
+function econUnit(){
+  const f = units().fuel;
+  return f === 'l100' ? 'L/100km' : (f === 'mpg' ? 'MPG' : 'km/L');
+}
+function fmtEconVal(kml){
+  if(kml == null || kml <= 0) return null;
+  const f = units().fuel;
+  if(f === 'l100') return (100 / kml).toFixed(1);
+  if(f === 'mpg')  return (kml * 2.352145).toFixed(1);
+  return Number(kml).toFixed(1);
+}
+function fmtEcon(kml){
+  const v = fmtEconVal(kml);
+  return v == null ? '—' : v + ' ' + econUnit();
+}
+function tempUnit(){ return units().temp === 'f' ? '°F' : '°C'; }
+function tempVal(c){
+  if(c == null) return null;
+  return units().temp === 'f' ? Math.round(c * 9 / 5 + 32) : Math.round(c);
+}
+function fmtTemp(c){
+  const v = tempVal(c);
+  return v == null ? '—' : v + tempUnit();
+}
 function renderHero(){
   $('hModel').textContent = (S.vehicle && S.vehicle.model) || 'My car';
-  countTo($('hRange'), S.range_km != null ? Math.round(S.range_km) : null);
+  countTo($('hRange'), distVal(S.range_km));
+  if($('hRangeUnit')) $('hRangeUnit').textContent = distUnit();
   const vm = S.vehicle_meta || {};
   const tboxOn = vm.online_api === true;
   $('hDot').className = 'dot' + ((S.moving || (!isHEV() && S.charging && S.charging.active) || (isHEV() && tboxOn)) ? ' on' : '');
@@ -1448,21 +1488,21 @@ function renderCards(){
   const battSub = isHEV()
     ? ('HV ' + (S.battery != null ? S.battery + '%' : '\u2014') + (S.volt12 != null ? ' \u00b7 ' + S.volt12.toFixed(2) + ' V' : ''))
     : ((S.battery != null ? S.battery + '%' : '\u2014') + (S.volt12_status ? ' \u00b7 12V ' + S.volt12_status : ''));
-  const distSub = (S.km && S.km.today != null ? S.km.today + ' km today' : 'No driving yet');
+  const distSub = (S.km && S.km.today != null ? fmtDist(S.km.today) + ' today' : 'No driving yet');
   const f = (S.fuel && typeof S.fuel === 'object') ? S.fuel : {};
   const vm = S.vehicle_meta || {};
   const srcTag = f.all_time_source === 'pump' ? 'pump' : f.all_time_source === 'telemetry' ? 'auto' : 'est.';
   const fuelCardSub = (f.pct != null ? f.pct + '%' : '\u2014') +
     (f.liters_est != null ? ' \u00b7 ~' + f.liters_est + ' L' : '');
   const econSub = f.all_time_kml != null
-    ? (f.all_time_kml + ' km/L (' + srcTag + ')' + (f.all_time_l_100 != null ? ' \u00b7 ' + f.all_time_l_100 + ' L/100' : ''))
-    : (f.l_100 != null ? f.l_100.toFixed(1) + ' L/100km' : 'No data yet');
+    ? (fmtEcon(f.all_time_kml) + ' (' + srcTag + ')')
+    : (f.l_100 != null && f.l_100 > 0 ? fmtEcon(100 / f.l_100) : 'No data yet');
   const alertCount = vm.unread_total || 0;
   const svcSub = (alertCount ? alertCount + ' unread' : 'No unread alerts') +
     (vm.sim_expires ? ' \u00b7 eSIM ' + vm.sim_expires : '');
 
   const climCard = isRO()
-    ? card('ac', 'Climate', (S.ac_on ? 'On' : 'Off') + (S.ac_temp_c != null ? ' \u00b7 Set ' + S.ac_temp_c + '\u00b0C' : ''), S.ac_on ? 'ok' : '', 'ac')
+    ? card('ac', 'Climate', (S.ac_on ? 'On' : 'Off') + (S.ac_temp_c != null ? ' \u00b7 Set ' + fmtTemp(S.ac_temp_c) : ''), S.ac_on ? 'ok' : '', 'ac')
     : ('<div class="card clim" data-page="ac">' +
         '<div class="cr"><button class="step" data-step="-1" aria-label="Cooler">&minus;</button>' +
           '<span class="temp num" id="climTemp">' + acTarget + '\u00b0</span>' +
@@ -1480,8 +1520,8 @@ function renderCards(){
 
   if(isHEV()){
     const dynTxt = f.dynamic_range_km != null
-      ? (' · Dynamic ~' + f.dynamic_range_km + ' km')
-      : (f.range_km != null ? ' · ' + Math.round(f.range_km) + ' km ECU' : '');
+      ? (' · Dynamic ~' + fmtDist(f.dynamic_range_km))
+      : (f.range_km != null ? ' · ' + fmtDist(f.range_km) + ' ECU' : '');
     $('cardGrid').innerHTML =
       climCard +
       card('door', 'Doors', ds.t, ds.cls, 'doors') +
@@ -1652,7 +1692,7 @@ function renderAc(){
   acShown = acSig();
   const el = $('pgAcBody');
   if(isRO()){
-    const setP = S.ac_temp_c != null ? S.ac_temp_c + '°C' : '—';
+    const setP = S.ac_temp_c != null ? fmtTemp(S.ac_temp_c) : '—';
     el.innerHTML =
       '<div class="panel"><div class="plbl">Climate status (read-only)</div>' +
       '<div class="pval num">' + (S.ac_on ? 'On' : 'Off') + '</div>' +
@@ -1996,6 +2036,13 @@ function renderTyres(){
     cap = known ? 'Live pressure from each wheel sensor.' : 'No wheel sensor has reported yet.';
   }
 
+  const uDisp = unit === 'kpa' ? 'kPa' : unit;
+  const wheelRows = (!indirect && t.some(w => w.psi != null))
+    ? '<div class="sech" style="padding-left:0;padding-right:0"><span class="ov">Wheels</span></div><div class="rowcard">' +
+      t.map(w => '<div class="row"><span class="rl">' + w.pos + '</span><span class="rv">' +
+        (w.psi != null ? w.psi.toFixed(unit === 'bar' ? 2 : (unit === 'kpa' ? 0 : 1)) + ' ' + uDisp : '—') +
+        (w.temp != null ? ' · ' + fmtTemp(w.temp) : '') + '</span></div>').join('') + '</div>'
+    : '';
   el.innerHTML = '<div class="topwrap" id="tyreCar">' +
       carTop({wheels: wheels, wheelVals: vals, codes: true, unlocked: !!S.unlocked}) + '</div>' +
     '<div class="topcap">' + cap + '</div>' +
@@ -2004,7 +2051,7 @@ function renderTyres(){
       (ok ? CK_OK : CK_BAD) + (S.tyre_status || '—') + '</span></span></div>' +
       (S.tpms_age_min != null ? '<div class="row"><span class="rl">Last wheel frame</span>' +
         '<span class="rv">' + S.tpms_age_min + ' min ago</span></div>' : '') +
-    '</div>' +
+    '</div>' + wheelRows +
     '<div class="note">' + (indirect
       ? 'This car uses indirect TPMS: it infers a soft tyre from wheel speed rather than from pressure ' +
         'sensors, so it reports a state per wheel (normal, insufficient) but never a pressure. Per-wheel ' +
@@ -2140,7 +2187,7 @@ function renderBatt(){
   if(isHEV()){
     const hs = S.hv_stats || {};
     const rowsH = [];
-    if(S.odometer != null) rowsH.push(['Odometer', Math.round(S.odometer).toLocaleString() + ' km']);
+    if(S.odometer != null) rowsH.push(['Odometer', fmtDist(S.odometer)]);
     if(h.usable_kwh != null) rowsH.push(['Hybrid pack size', h.usable_kwh + ' kWh']);
     if(hs.samples) rowsH.push(['HV samples recorded', hs.samples + (hs.window_days ? ' (last ' + hs.window_days + 'd)' : '')]);
     el.innerHTML =
@@ -2398,16 +2445,16 @@ function calDay(x, cy, cm){
     {weekday: 'long', day: 'numeric', month: 'long'});
   if(isHEV()){
     let h = '<div class="rowcard calcard"><div class="calch">' + when + '</div>' +
-      '<div class="caltot">' + calStat(x.km, 'km driven') + calStat(x.fuel_l ? x.fuel_l + ' L' : '—', 'fuel used') +
-      calStat(x.kml != null ? x.kml : '—', 'km/L') + '</div>';
+      '<div class="caltot">' + calStat(distVal(x.km), distUnit() + ' driven') + calStat(x.fuel_l ? x.fuel_l + ' L' : '—', 'fuel used') +
+      calStat(x.kml != null ? fmtEconVal(x.kml) : '—', econUnit()) + '</div>';
     (x.trips || []).forEach(t => {
       h += '<div class="row"><span class="rl">' + t.from + (t.to !== t.from ? ' – ' + t.to : '') +
-        (t.min >= 1 ? '<small>' + t.min + ' min' + (t.kml != null ? ' · ' + (t.kml_source === 'est' ? '~' : '') + t.kml + ' km/L' : '') + '</small>' : '') + '</span>' +
-        '<span class="rv">' + t.km + ' km</span></div>';
+        (t.min >= 1 ? '<small>' + t.min + ' min' + (t.kml != null ? ' · ' + (t.kml_source === 'est' ? '~' : '') + fmtEcon(t.kml) : '') + '</small>' : '') + '</span>' +
+        '<span class="rv">' + fmtDist(t.km) + '</span></div>';
     });
     (x.refuels || []).forEach(rf => {
       h += '<div class="row"><span class="rl">Refueled · ' + rf.liters + ' L' + (rf.full_tank ? ' (full)' : '') +
-        (rf.tank_stats ? '<small>' + rf.tank_stats.km + ' km · ' + rf.tank_stats.kml + ' km/L</small>' : '') + '</span>' +
+        (rf.tank_stats ? '<small>' + fmtDist(rf.tank_stats.km) + ' · ' + fmtEcon(rf.tank_stats.kml) + '</small>' : '') + '</span>' +
         '<span class="rv">' + (rf.total_cost != null ? money(rf.total_cost) : '') + '</span></div>';
     });
     if(!(x.trips || []).length && !(x.refuels || []).length)
@@ -2480,11 +2527,11 @@ async function renderDist(){
   const per = t.days_driven ? Math.round(t.km / t.days_driven) : null;
   if(isHEV()){
     el.insertAdjacentHTML('beforeend',
-      '<div class="caltot">' + calStat(t.km || 0, 'km driven') + calStat(t.fuel_l ? t.fuel_l + ' L' : '0', 'est. fuel') +
+      '<div class="caltot">' + calStat(distVal(t.km || 0), distUnit() + ' driven') + calStat(t.fuel_l ? t.fuel_l + ' L' : '0', 'est. fuel') +
         calStat(t.refuel_l ? t.refuel_l + ' L' : '0', 'refueled') + '</div>' +
-      '<div class="caltot mid">' + calStat(t.kml != null ? t.kml : '—', 'km/L') +
+      '<div class="caltot mid">' + calStat(t.kml != null ? fmtEconVal(t.kml) : '—', econUnit()) +
         calStat(t.refuel_cost ? money(t.refuel_cost) : '—', 'fuel spend') +
-        calStat(per != null ? per : '—', 'km per driving day') + '</div>' +
+        calStat(per != null ? distVal(per) : '—', distUnit() + ' per driving day') + '</div>' +
       (t.days_driven ? '<div class="calsub">' + t.days_driven + (t.days_driven === 1 ? ' day' : ' days') +
         ' driven · ' + (t.trips || 0) + (t.trips === 1 ? ' trip' : ' trips') + ' · ' +
         (t.refuels || 0) + (t.refuels === 1 ? ' refuel' : ' refuels') + '</div>' : '') +
@@ -2672,14 +2719,14 @@ function renderFlex(){
     el.innerHTML =
       '<div class="flexc"><div class="fm">' + ((S.vehicle && S.vehicle.model) || 'My HEV') + '</div>' +
       '<div class="fsub">Self-hosted telematics · HEV</div>' +
-      '<div class="fbig num">' + (S.km && S.km.month != null ? S.km.month.toLocaleString() : D) +
-        '<u>km this month</u></div>' +
+      '<div class="fbig num">' + (S.km && S.km.month != null ? distVal(S.km.month).toLocaleString() : D) +
+        '<u>' + distUnit() + ' this month</u></div>' +
       '<div class="fgrid2">' +
-      cell(f.all_time_kml != null ? f.all_time_kml + ' km/L' : D, 'all-time economy') +
-      cell(f.range_km != null ? Math.round(f.range_km) + ' km' : D, 'range now') +
+      cell(f.all_time_kml != null ? fmtEcon(f.all_time_kml) : D, 'all-time economy') +
+      cell(f.range_km != null ? fmtDist(f.range_km) : D, 'range now') +
       cell(f.pct != null ? Math.round(f.pct) + '%' : D, 'fuel tank') +
       cell(S.battery != null ? S.battery + '%' : D, 'HV battery') +
-      cell(S.odometer != null ? Math.round(S.odometer).toLocaleString() + ' km' : D, 'odometer') +
+      cell(S.odometer != null ? fmtDist(S.odometer) : D, 'odometer') +
       cell(S.volt12 != null ? S.volt12.toFixed(2) + ' V' : D, '12V aux') +
       '</div>' +
       '<div class="ffoot">Self-hosted OpenLinko · read-only CarLinko data.</div>' +
@@ -2795,11 +2842,13 @@ function renderAcct(){
   $('aModel').textContent = (S.vehicle && S.vehicle.model) || 'My car';
   const vin = (S.vehicle && S.vehicle.vin) || '';
   $('aVin').textContent = vin ? (vinShown ? vin : 'VIN ' + vin.slice(0, 3) + '…' + vin.slice(-3)) : '';
-  $('aOdo').textContent = S.odometer != null ? Math.round(S.odometer).toLocaleString() : '—';
+  $('aOdo').textContent = S.odometer != null ? distVal(S.odometer).toLocaleString() : '—';
+  if($('aOdoUnit')) $('aOdoUnit').textContent = distUnit() + ' total';
   $('aCar').src = $('hCar').src;
 
   const th = readTheme();
   const ui = (document.cookie.match(/(?:^|;\s*)ui=(\w+)/) || [])[1] || 'v2';
+  const u = units();
   const segRow = (ic, label, name, opts, curVal) =>
     '<div class="row"><span class="ri">' + icon(ic) + '</span>' +
     '<span class="rl">' + label + '</span><span class="seg">' +
@@ -2807,7 +2856,7 @@ function renderAcct(){
       '>' + o[1] + '</button>').join('') + '</span></div>';
 
   const linkRows = isHEV() ? [
-    {ic: 'fuel',   t: 'Fuel & economy',    s: 'All-time km/L, auto refuels & Rp/L price', fn: () => openPage('fuel')},
+    {ic: 'fuel',   t: 'Fuel & economy',    s: 'All-time ' + econUnit() + ', auto refuels & price', fn: () => openPage('fuel')},
     {ic: 'link',   t: 'Alerts & service',  s: 'eSIM, auth expiry, notices & maintenance', fn: () => openPage('svc')},
     {ic: 'chart',  t: 'Share card',        s: 'Month & HEV stats as a shareable card', fn: () => openPage('flex')},
     {ic: 'camera', t: 'Update car photo',  s: 'Re-fetch the render from CarLinko', fn: async () => {
@@ -2832,6 +2881,10 @@ function renderAcct(){
   $('acctRows').innerHTML =
     segRow('moon', 'Appearance', 'th', [['auto', 'Auto'], ['light', 'Light'], ['dark', 'Dark']], th) +
     segRow('car', 'Default view', 'ui', [['v1', 'Classic'], ['v2', 'V2']], ui) +
+    segRow('fuel', 'Fuel economy', 'ufuel', [['kml', 'km/L'], ['l100', 'L/100'], ['mpg', 'MPG']], u.fuel) +
+    segRow('tyre', 'Tyre pressure', 'utyre', [['psi', 'PSI'], ['bar', 'bar'], ['kpa', 'kPa']], u.tyre) +
+    segRow('car', 'Distance', 'udist', [['km', 'km'], ['mi', 'mi']], u.dist) +
+    segRow('ac', 'Temperature', 'utemp', [['c', '°C'], ['f', '°F']], u.temp) +
     linkRows.map((r, i) =>
       '<button class="row" data-r="' + i + '"><span class="ri">' + icon(r.ic) + '</span>' +
       '<span class="rl">' + r.t + (r.s ? '<small>' + r.s + '</small>' : '') + '</span>' + CHEV + '</button>').join('');
@@ -2845,6 +2898,25 @@ function renderAcct(){
     renderAcct();
     if(b.dataset.ui === 'v1') toast('Classic will open from the app icon');
   });
+  const bindUnit = (attr, key) => {
+    $('acctRows').querySelectorAll('[data-' + attr + ']').forEach(b => b.onclick = async () => {
+      const val = b.dataset[attr];
+      const r = await api('api/config', {method: 'POST', headers: {'content-type': 'application/json'},
+        body: JSON.stringify({[key]: val})});
+      if(r.ok){
+        await load();
+        renderAll(true);
+        renderAcct();
+        toast('Unit updated');
+      } else {
+        toast(r.error || 'Failed to save unit');
+      }
+    });
+  };
+  bindUnit('ufuel', 'fuel_unit');
+  bindUnit('utyre', 'tyre_unit');
+  bindUnit('udist', 'dist_unit');
+  bindUnit('utemp', 'temp_unit');
   $('aNote').textContent = 'Data source: your own CarLinko account, self-hosted. Nothing leaves this server.';
 }
 
@@ -3233,33 +3305,37 @@ function renderFuel(){
 
   const autoRows = (f.auto_refuels || []).map(a =>
     '<div class="row"><span class="rl">' + a.dt + '<small>' + a.pct0 + '% → ' + a.pct1 + '%' +
-      (a.odometer != null ? ' · ' + a.odometer.toLocaleString() + ' km' : '') + '</small></span>' +
+      (a.odometer != null ? ' · ' + fmtDist(a.odometer) : '') + '</small></span>' +
       '<span class="rv">~' + a.liters_est + ' L</span></div>').join('');
 
   const dynDelta = f.dynamic_delta_km != null
-    ? ((f.dynamic_delta_km >= 0 ? '+' : '') + f.dynamic_delta_km + ' km vs ECU')
-    : 'Learning (needs ≥ 5 km driven)';
+    ? ((f.dynamic_delta_km >= 0 ? '+' : '') + distVal(f.dynamic_delta_km) + ' ' + distUnit() + ' vs ECU')
+    : 'Learning (needs ≥ ' + fmtDist(5) + ')';
   const dynSub = f.dynamic_source === '7d'
-    ? 'Based on your last 7 days (' + f.dynamic_kml + ' km/L)'
+    ? 'Based on your last 7 days (' + fmtEcon(f.dynamic_kml) + ')'
     : f.dynamic_source === 'all_time'
-      ? 'Based on your all-time average (' + f.dynamic_kml + ' km/L)'
+      ? 'Based on your all-time average (' + fmtEcon(f.dynamic_kml) + ')'
       : 'Adapts automatically once real driving is logged';
+  const kmlForCost = f.all_time_kml || f.implied_kml;
+  const runCost = (kmlForCost && kmlForCost > 0)
+    ? money((units().dist === 'mi' ? (price / (kmlForCost * 0.621371)) : (price / kmlForCost)))
+    : '—';
 
   el.innerHTML =
     '<div class="panel"><div class="plbl">Dynamic range<small class="plsub">' + dynSub + '</small></div>' +
-    '<div class="pval num">' + (f.dynamic_range_km != null ? '~' + f.dynamic_range_km : (f.range_km != null ? Math.round(f.range_km) : '—')) + '<span class="u">km</span></div>' +
+    '<div class="pval num">' + (f.dynamic_range_km != null ? '~' + distVal(f.dynamic_range_km) : (f.range_km != null ? distVal(f.range_km) : '—')) + '<span class="u">' + distUnit() + '</span></div>' +
     '<div class="stats">' +
-      '<div><b class="num">' + (f.range_km != null ? Math.round(f.range_km) + ' km' : '—') + '</b><span>Car ECU (fixed)</span></div>' +
-      '<div><b class="num">' + (f.dynamic_full_range_km != null ? '~' + f.dynamic_full_range_km + ' km' : (f.est_full_range_km != null ? '~' + f.est_full_range_km + ' km' : '—')) + '</b><span>Full tank est.</span></div>' +
+      '<div><b class="num">' + (f.range_km != null ? fmtDist(f.range_km) : '—') + '</b><span>Car ECU (fixed)</span></div>' +
+      '<div><b class="num">' + (f.dynamic_full_range_km != null ? '~' + fmtDist(f.dynamic_full_range_km) : (f.est_full_range_km != null ? '~' + fmtDist(f.est_full_range_km) : '—')) + '</b><span>Full tank est.</span></div>' +
       '<div><b>' + dynDelta + '</b><span>Difference</span></div>' +
     '</div></div>' +
 
     '<div class="panel"><div class="plbl">All-time fuel economy<small class="plsub">' + srcLabel + '</small></div>' +
-    '<div class="pval num">' + (f.all_time_kml != null ? f.all_time_kml : '—') + '<span class="u">km/L</span></div>' +
+    '<div class="pval num">' + (f.all_time_kml != null ? fmtEconVal(f.all_time_kml) : '—') + '<span class="u">' + econUnit() + '</span></div>' +
     '<div class="stats">' +
-      '<div><b class="num">' + (f.all_time_l_100 != null ? f.all_time_l_100 : '—') + '</b><span>L/100km</span></div>' +
-      '<div><b class="num">' + (f.telemetry_km ? f.telemetry_km.toLocaleString() + ' km' : '—') + '</b><span>Auto tracked</span></div>' +
-      '<div><b class="num">' + (f.est_full_range_km != null ? '~' + f.est_full_range_km + ' km' : '—') + '</b><span>Est. full tank</span></div>' +
+      '<div><b class="num">' + runCost + '</b><span>per ' + distUnit() + '</span></div>' +
+      '<div><b class="num">' + (f.telemetry_km ? fmtDist(f.telemetry_km) : '—') + '</b><span>Auto tracked</span></div>' +
+      '<div><b class="num">' + (f.est_full_range_km != null ? '~' + fmtDist(f.est_full_range_km) : '—') + '</b><span>Est. full tank</span></div>' +
     '</div></div>' +
 
     '<div class="panel"><div class="plbl">Fuel tank now (' + tankL + ' L)</div>' +
@@ -3284,19 +3360,21 @@ function renderFuel(){
       '<button class="hubtn2" id="fcSave">Save settings</button>' +
     '</div>' +
     '<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--hair)">' +
-      '<label style="' + lblStyle + '">Trip distance estimate (km)</label>' +
+      '<label style="' + lblStyle + '">Trip distance estimate (' + distUnit() + ')</label>' +
       '<div style="display:flex;gap:10px;align-items:center">' +
-        '<input id="tcKm" type="number" value="100" min="1" style="' + inStyle + '">' +
+        '<input id="tcKm" type="number" value="' + (units().dist === 'mi' ? 60 : 100) + '" min="1" style="' + inStyle + '">' +
         '<b id="tcRes" class="num" style="white-space:nowrap;font-size:14px">—</b>' +
       '</div></div></div>';
 
   const calcTrip = () => {
-    const km = +$('tcKm').value || 0;
+    const dIn = +$('tcKm').value || 0;
+    const km = units().dist === 'mi' ? dIn / 0.621371 : dIn;
     const p = +$('fcPrice').value || price;
     const kml = f.all_time_kml || f.implied_kml || 17;
     const lit = km / kml;
+    const perUnit = units().dist === 'mi' ? p / (kml * 0.621371) : p / kml;
     $('tcRes').textContent = '~' + lit.toFixed(1) + ' L · ' + money(lit * p);
-    $('fcOut').textContent = 'Running cost: ' + money(p / kml) + ' / km';
+    $('fcOut').textContent = 'Running cost: ' + money(perUnit) + ' / ' + distUnit();
   };
   calcTrip();
   $('tcKm').oninput = calcTrip;
@@ -3355,19 +3433,21 @@ function renderSvc(){
 
     '<div class="sech" style="padding-left:0;padding-right:0"><span class="ov">Local service reminder</span></div>' +
     '<div class="panel"><div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">' +
-      '<div><label style="' + lblStyle + '">Next service (km)</label><input id="srKm" type="number" value="' + (sr.next_km || '') + '" placeholder="e.g. 20000" style="' + inStyle + '"></div>' +
+      '<div><label style="' + lblStyle + '">Next service (' + distUnit() + ')</label><input id="srKm" type="number" value="' + (sr.next_km ? distVal(sr.next_km) : '') + '" placeholder="e.g. 20000" style="' + inStyle + '"></div>' +
       '<div><label style="' + lblStyle + '">Next service date</label><input id="srDate" type="date" value="' + huEsc(sr.next_date || '') + '" style="' + inStyle + '"></div>' +
     '</div>' +
     '<div style="margin-top:10px"><label style="' + lblStyle + '">Note</label><input id="srNote" type="text" value="' + huEsc(sr.note || '') + '" placeholder="e.g. 20k km service / oil" style="' + inStyle + '"></div>' +
     '<div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px">' +
-      '<span style="font-size:12.5px;color:var(--mut)">' + (sr.next_km && S.odometer != null ? Math.max(0, sr.next_km - Math.round(S.odometer)).toLocaleString() + ' km remaining' : 'Stored locally only') + '</span>' +
+      '<span style="font-size:12.5px;color:var(--mut)">' + (sr.next_km && S.odometer != null ? fmtDist(Math.max(0, sr.next_km - Math.round(S.odometer))) + ' remaining' : 'Stored locally only') + '</span>' +
       '<button class="hubtn2" id="srSave">Save reminder</button>' +
     '</div></div>';
 
   $('srSave').onclick = async () => {
+    const rawSvc = $('srKm').value ? +$('srKm').value : null;
+    const kmSvc = rawSvc != null ? Math.round(units().dist === 'mi' ? rawSvc / 0.621371 : rawSvc) : null;
     const r = await api('api/config', {method: 'POST', headers: {'content-type': 'application/json'},
       body: JSON.stringify({service_reminder: {
-        next_km: $('srKm').value ? +$('srKm').value : null,
+        next_km: kmSvc,
         next_date: $('srDate').value || '',
         note: $('srNote').value.trim(),
       }})});

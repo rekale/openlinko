@@ -85,6 +85,22 @@ CREATE TABLE IF NOT EXISTS refuels (
 def _read_only():
     return bool(_creds().get("read_only", False))
 
+def _tyre_unit():
+    u = str(_creds().get("tyre_unit") or "psi").lower()
+    return u if u in ("psi", "bar", "kpa") else "psi"
+
+def _units():
+    c = _creds()
+    fuel = str(c.get("fuel_unit") or "kml").lower()
+    dist = str(c.get("dist_unit") or "km").lower()
+    temp_u = str(c.get("temp_unit") or "c").lower()
+    return {
+        "fuel": fuel if fuel in ("kml", "l100", "mpg") else "kml",
+        "tyre": _tyre_unit(),
+        "dist": dist if dist in ("km", "mi") else "km",
+        "temp": temp_u if temp_u in ("c", "f") else "c",
+    }
+
 def _tank_liters():
     try:
         v = float(_creds().get("tank_liters") or 51.0)
@@ -858,8 +874,9 @@ def pressure(x):
     # raw tyre byte -> value in the configured display unit (psi | bar | kpa)
     if x == 0xFF: return None
     kpa = x * TPMS_SCALE
-    if TYRE_UNIT == "bar": return round(kpa / 100.0, 2)
-    if TYRE_UNIT == "kpa": return round(kpa)
+    unit = _tyre_unit()
+    if unit == "bar": return round(kpa / 100.0, 2)
+    if unit == "kpa": return round(kpa)
     return round(kpa * 0.145038, 1)
 def temp(x): return None if x == 0xFF else int(x * 0.65 - 40)   # truncated, as the app does (#15)
 
@@ -1789,6 +1806,8 @@ def summary():
     out = _summary()
     out["api_version"] = API_VERSION
     out["read_only"] = _read_only()
+    out["units"] = _units()
+    out["tyre_unit"] = out["units"]["tyre"]
     if not DEMO:
         try:
             import auth
@@ -2503,6 +2522,12 @@ def _cache_hit(raw):
     st = _stream_state
     return st["body"] is not None and raw == st["raw"] and time.time() - st["built"] < STREAM_FRESH
 
+def _invalidate_summary():
+    """Force the next /api/summary or /api/stream read to rebuild after config changes."""
+    with _stream_cv:
+        _stream_state["body"] = None
+        _stream_state["t"] = 0.0
+
 def cached_summary():
     """Summary body, rebuilt only when the newest frame changed or the cache is STREAM_FRESH old.
     /api/summary and the stream share it, so a page load after a push costs no extra build."""
@@ -3141,7 +3166,8 @@ class H(BaseHTTPRequestHandler):
                 body = json.loads(self.rfile.read(n).decode() or "{}")
                 if not isinstance(body, dict):
                     body = {}
-                fields = ("resync_km", "car_image", "petrol_price", "tank_liters", "service_reminder")
+                fields = ("resync_km", "car_image", "petrol_price", "tank_liters", "service_reminder",
+                          "fuel_unit", "tyre_unit", "dist_unit", "temp_unit")
                 known = [k for k in fields if k in body]
                 if not known:
                     self._send(200, json.dumps({"ok": False,
@@ -3152,6 +3178,17 @@ class H(BaseHTTPRequestHandler):
                     self._send(200, json.dumps({"ok": False,
                                                 "error": "resync_km must be skip or count"}).encode(),
                                "application/json"); return
+                _unit_opts = {
+                    "fuel_unit": ("kml", "l100", "mpg"),
+                    "tyre_unit": ("psi", "bar", "kpa"),
+                    "dist_unit": ("km", "mi"),
+                    "temp_unit": ("c", "f"),
+                }
+                for uk, opts in _unit_opts.items():
+                    if uk in body and str(body[uk] or "").lower() not in opts:
+                        self._send(200, json.dumps({"ok": False,
+                                                    "error": f"{uk} must be one of {opts}"}).encode(),
+                                   "application/json"); return
                 cpath = os.path.join(_DATA, "creds.json")
                 try:
                     c = json.load(open(cpath))
@@ -3159,6 +3196,9 @@ class H(BaseHTTPRequestHandler):
                     c = {}
                 if "resync_km" in body:
                     c["resync_km"] = body["resync_km"]
+                for uk in _unit_opts:
+                    if uk in body:
+                        c[uk] = str(body[uk]).lower()
                 if "petrol_price" in body:
                     pp = float(body["petrol_price"])
                     if not (0 < pp <= 1000000):
@@ -3195,6 +3235,7 @@ class H(BaseHTTPRequestHandler):
                 json.dump(c, open(cpath, "w"), indent=2)
                 try: os.chmod(cpath, 0o600)
                 except Exception: pass
+                _invalidate_summary()
                 self._send(200, json.dumps({
                     "ok": True,
                     "resync_km": c.get("resync_km", "skip"),
@@ -3202,6 +3243,7 @@ class H(BaseHTTPRequestHandler):
                     "petrol_price": c.get("petrol_price", _petrol_price()),
                     "tank_liters": c.get("tank_liters", _tank_liters()),
                     "service_reminder": c.get("service_reminder", _service_reminder()),
+                    "units": _units(),
                     "ignored": ignored,
                 }).encode(), "application/json")
             except Exception as e:
