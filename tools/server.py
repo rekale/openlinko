@@ -22,15 +22,17 @@ _poll_lock = threading.Lock()
 
 def live_poll():
     """On-demand: poll the car over HTTPS REST (fallback to WS only if transport=='ws').
-    Returns (ok, msg). Single-flight via lock so rapid taps don't stack connections."""
+    Returns (ok, msg) where msg is 'ok' (changed), 'unchanged', 'car offline', or 'busy'.
+    Single-flight via lock so rapid taps don't stack connections."""
     if not _poll_lock.acquire(blocking=False):
         return False, "busy"
     try:
         import logger as L
+        prev_raw = _latest_raw()
         conn = db_connect()
         try:
             use_ws = str(_creds().get("transport") or "rest").lower() == "ws"
-            st = L.poll_once(conn) if use_ws else L.poll_rest(conn)
+            st = L.poll_once(conn) if use_ws else L.poll_rest(conn, dedupe=True)
             conn.commit()
         finally:
             conn.close()
@@ -38,7 +40,11 @@ def live_poll():
             _vehicle_meta(force_online=True)
         except Exception:
             pass
-        return (st is not None), ("ok" if st else "car offline")
+        _invalidate_summary()
+        if st is None:
+            return False, "car offline"
+        new_raw = _latest_raw()
+        return True, ("unchanged" if (prev_raw is not None and new_raw == prev_raw) else "ok")
     except Exception as e:
         return False, repr(e)
     finally:

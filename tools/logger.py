@@ -165,9 +165,10 @@ def reload_config():
     if os.path.exists(_TOKEN_FILE):
         TOKEN = open(_TOKEN_FILE).read().strip() or TOKEN
 
-def poll_rest(conn, _retried=False):
+def poll_rest(conn, _retried=False, dedupe=False):
     """Single telemetry read over HTTPS (TLS): GET /user/vehicle/state/{vehicleId}.
-    Returns the same hex blob as WS action:6 without sending the auth token over plaintext ws://."""
+    Returns the same hex blob as WS action:6 without sending the auth token over plaintext ws://.
+    When dedupe=True (used by manual /api/refresh), an unchanged blob does not insert a duplicate row."""
     global TOKEN
     import auth, requests
     if not _retried:
@@ -187,7 +188,7 @@ def poll_rest(conn, _retried=False):
             print(f"REST token invalid ({code}); self-logging in...")
             try:
                 TOKEN = auth.login()
-                return poll_rest(conn, _retried=True)
+                return poll_rest(conn, _retried=True, dedupe=dedupe)
             except Exception as e:
                 print("REST self-login FAILED:", e)
                 return None
@@ -198,7 +199,15 @@ def poll_rest(conn, _retried=False):
     dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
     if blob:
         d = decode(blob)
+        _, prev_blob = _stream_latest_row(conn)
+        changed = (blob != prev_blob)
+        if dedupe and not changed:
+            print(f"{dt}  [HTTPS] battery={d.get('battery')}%  range={d.get('range_km')}km  "
+                  f"odo?={d.get('odo_guess')}  spd={d.get('speed')}  unl={d.get('unlocked')}  (unchanged)")
+            return d
         _store_guarded(conn, ts, dt, d, blob)
+        if changed:
+            _set_lstate(conn, last_change_ts=ts)
         print(f"{dt}  [HTTPS] battery={d.get('battery')}%  range={d.get('range_km')}km  "
               f"odo?={d.get('odo_guess')}  spd={d.get('speed')}  unl={d.get('unlocked')}")
         return d
