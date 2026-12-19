@@ -161,6 +161,48 @@ def reload_config():
     if os.path.exists(_TOKEN_FILE):
         TOKEN = open(_TOKEN_FILE).read().strip() or TOKEN
 
+def poll_rest(conn, _retried=False):
+    """Single telemetry read over HTTPS (TLS): GET /user/vehicle/state/{vehicleId}.
+    Returns the same hex blob as WS action:6 without sending the auth token over plaintext ws://."""
+    global TOKEN
+    import auth, requests
+    if not _retried:
+        reload_config()
+        conn.executescript(SCHEMA)
+    if not VEHICLE:
+        print("poll_rest: vehicle_id missing from creds.json")
+        return None
+    if auth.login_status() is not None:
+        print("poll_rest: skipped while login guard holds")
+        return None
+    url = f"{auth.api_base()}/user/vehicle/state/{VEHICLE}"
+    r = requests.get(url, headers=auth.headers_for({}, token=TOKEN), timeout=20).json()
+    code = str(r.get("code"))
+    if code != "0000":
+        if not _retried and code in ("9997", "40001", "40003", "401", "1001", "1002"):
+            print(f"REST token invalid ({code}); self-logging in...")
+            try:
+                TOKEN = auth.login()
+                return poll_rest(conn, _retried=True)
+            except Exception as e:
+                print("REST self-login FAILED:", e)
+                return None
+        print("REST poll error:", code, str(r.get("msg"))[:80])
+        return None
+    blob = r.get("data") if isinstance(r.get("data"), str) else None
+    ts = int(time.time())
+    dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+    if blob:
+        d = decode(blob)
+        _store_guarded(conn, ts, dt, d, blob)
+        print(f"{dt}  [HTTPS] battery={d.get('battery')}%  range={d.get('range_km')}km  "
+              f"odo?={d.get('odo_guess')}  spd={d.get('speed')}  unl={d.get('unlocked')}")
+        return d
+    conn.execute("INSERT OR REPLACE INTO telemetry VALUES (?,?,?,?,?,?,?,?)",
+                 (ts, dt, None, None, None, None, 0, None))
+    print(f"{dt}  [HTTPS] (no blob — car offline)")
+    return None
+
 def poll_once(conn, _retried=False):
     global TOKEN
     if not _retried:
@@ -900,6 +942,7 @@ def main():
     ap.add_argument("--loop", type=int, default=0, help="fixed seconds between polls; 0 = single")
     ap.add_argument("--adaptive", action="store_true", help="fast when awake, slow when parked")
     ap.add_argument("--stream", action="store_true", help="persistent WS socket, push-driven (recommended)")
+    ap.add_argument("--rest", action="store_true", help="poll over HTTPS REST (/user/vehicle/state) instead of plaintext WS")
     args = ap.parse_args()
     conn = sqlite3.connect(DB, timeout=15)
     try:                                   # WAL: the dashboard can read while this keeps writing
@@ -913,17 +956,18 @@ def main():
     elif not LOC_ON:
         try: _loc_purge(conn)                 # location off: an old history still ages out
         except sqlite3.Error: pass
+    poller = poll_rest if args.rest else poll_once
     if args.stream:
         stream_loop(conn)
     elif args.adaptive:
         adaptive_loop(conn)
     elif args.loop <= 0:
-        poll_once(conn); conn.commit()
+        poller(conn); conn.commit()
     else:
-        print(f"logging every {args.loop}s to {os.path.abspath(DB)}  (Ctrl-C to stop)")
+        print(f"logging every {args.loop}s to {os.path.abspath(DB)}  ({'HTTPS REST' if args.rest else 'WS'}, Ctrl-C to stop)")
         while True:
             try:
-                poll_once(conn); conn.commit()
+                poller(conn); conn.commit()
             except Exception as e:
                 print("poll error:", repr(e))
             time.sleep(args.loop)
