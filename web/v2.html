@@ -1272,7 +1272,12 @@ function renderHero(){
   $('hState').textContent = isHEV()
     ? (S.moving ? 'Driving' : (tboxOn ? 'Online · Parked' : 'Parked'))
     : (S.moving ? 'Driving' : (S.charging && S.charging.active) ? 'Charging' : 'Powered off');
-  $('hWhen').textContent = '\u00b7  Updated ' + (ago(S.updated) || 'never');
+  if(S.stream_alive && S.last_change){
+    const lc = ago(S.last_change);
+    $('hWhen').textContent = '\u00b7  Live \u00b7 ' + (lc === 'just now' ? 'Just changed' : 'Changed ' + lc);
+  } else {
+    $('hWhen').textContent = '\u00b7  Updated ' + (ago(S.updated) || 'never');
+  }
   renderBars();
   const charging = !isHEV() && (!!(S.charging && S.charging.active) || /[?&]cable=1/.test(location.search));
   $('carWrap').classList.toggle('charging', charging && isJ5());
