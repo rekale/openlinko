@@ -21,17 +21,23 @@ API_VERSION = 1
 _poll_lock = threading.Lock()
 
 def live_poll():
-    """On-demand: poll the car's WebSocket right now and store the frame.
-    Returns (ok, msg). Single-flight via lock so rapid taps don't stack WS connections."""
+    """On-demand: poll the car over HTTPS REST (fallback to WS only if transport=='ws').
+    Returns (ok, msg). Single-flight via lock so rapid taps don't stack connections."""
     if not _poll_lock.acquire(blocking=False):
         return False, "busy"
     try:
         import logger as L
         conn = db_connect()
         try:
-            st = L.poll_once(conn); conn.commit()
+            use_ws = str(_creds().get("transport") or "rest").lower() == "ws"
+            st = L.poll_once(conn) if use_ws else L.poll_rest(conn)
+            conn.commit()
         finally:
             conn.close()
+        try:
+            _vehicle_meta(force_online=True)
+        except Exception:
+            pass
         return (st is not None), ("ok" if st else "car offline")
     except Exception as e:
         return False, repr(e)
@@ -61,11 +67,51 @@ def _resync_skip():
     except Exception:
         return True
 
+REFUELS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS refuels (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts              INTEGER NOT NULL,
+  odometer        INTEGER,
+  liters          REAL NOT NULL,
+  price_per_l     REAL,
+  total_cost      REAL,
+  full_tank       INTEGER NOT NULL DEFAULT 1,
+  fuel_pct_before INTEGER,
+  fuel_pct_after  INTEGER,
+  note            TEXT
+);
+"""
+
+def _read_only():
+    return bool(_creds().get("read_only", False))
+
+def _tank_liters():
+    try:
+        v = float(_creds().get("tank_liters") or 51.0)
+        return v if v > 0 else 51.0
+    except Exception:
+        return 51.0
+
+def _petrol_price():
+    try:
+        v = float(_creds().get("petrol_price") or 16250)
+        return v if v > 0 else 16250.0
+    except Exception:
+        return 16250.0
+
+def _service_reminder():
+    sr = _creds().get("service_reminder")
+    return sr if isinstance(sr, dict) else {"next_km": None, "next_date": "", "note": ""}
+
 def _ensure_db():
-    """Create the telemetry table if missing so summary() never hits a fresh/empty DB."""
+    """Create telemetry and refuels tables if missing so summary() never hits a fresh/empty DB."""
     try:
         import logger as L
-        conn = sqlite3.connect(DB); conn.executescript(L.SCHEMA); conn.commit(); conn.close()
+        conn = sqlite3.connect(DB)
+        conn.executescript(L.SCHEMA)
+        conn.executescript(REFUELS_SCHEMA)
+        conn.commit()
+        conn.close()
     except Exception:
         pass
 # Vehicle identity (plate/model/VIN) comes from creds.json; the client hides plate+VIN by
@@ -192,6 +238,300 @@ def _vehicle_raw(force=False):
     v = (data[0] if isinstance(data, list) and data else data) if data else {}
     _VEH_CACHE["v"] = v or {}; _VEH_CACHE["t"] = time.time()
     return _VEH_CACHE["v"]
+
+_META_CACHE = {"online": None, "online_t": 0.0,
+               "unread": None, "unread_t": 0.0,
+               "notice_cfg": None, "notice_cfg_t": 0.0,
+               "terminal": None, "terminal_t": 0.0}
+
+def _signed_get(path, params=None):
+    import auth, requests
+    if auth.login_status() is not None:
+        return None
+    params = params or {}
+    r = requests.get(auth.api_base() + path, params=params or None,
+                     headers=auth.headers_for(params, token=_read_token()), timeout=15).json()
+    if str(r.get("code")) != "0000":
+        return None
+    return r.get("data")
+
+def _vehicle_meta(force_online=False):
+    """Cached read-only CarLinko metadata over HTTPS (eSIM/auth expiry, real T-Box online flag,
+    unread notices, alert config, maintenance mode). Never triggers logins in a loop."""
+    if DEMO:
+        return {}
+    now = time.time()
+    c = _creds()
+    vid = str(c.get("vehicle_id") or "")
+    out = {"online_api": _META_CACHE["online"],
+           "sim_expires": None, "auth_begin": None, "auth_expires": None,
+           "owner": None, "carlinko_year": None, "carlinko_model": None,
+           "unread": _META_CACHE["unread"], "unread_total": 0,
+           "alerts": _META_CACHE["notice_cfg"],
+           "maintenance_mode": None}
+    if not vid:
+        return out
+    try:
+        v = _vehicle_raw()
+        out["sim_expires"] = (v.get("simExpiredTime") or "")[:10] or None
+        out["auth_begin"] = (v.get("beginTime") or "")[:10] or None
+        out["auth_expires"] = (v.get("endTime") or "")[:10] or None
+        out["owner"] = v.get("owner")
+        out["carlinko_year"] = v.get("year")
+        out["carlinko_model"] = v.get("model")
+    except Exception:
+        pass
+    if force_online or (now - _META_CACHE["online_t"]) > 60:
+        try:
+            d = _signed_get(f"/user/vehicle/isOnline/{vid}")
+            if isinstance(d, bool):
+                _META_CACHE["online"] = d
+            _META_CACHE["online_t"] = now
+        except Exception:
+            _META_CACHE["online_t"] = now
+    out["online_api"] = _META_CACHE["online"]
+    if (now - _META_CACHE["unread_t"]) > 900:
+        try:
+            d = _signed_get("/user/notice/unReadCount", {"vehicleId": vid})
+            if isinstance(d, dict):
+                _META_CACHE["unread"] = {
+                    "system": (d.get("systemNoticeVo") or {}).get("count") or 0,
+                    "control": (d.get("controlNoticeVo") or {}).get("count") or 0,
+                    "vehicle": (d.get("vehicleNoticeVo") or {}).get("count") or 0,
+                    "service": (d.get("serviceNoticeVo") or {}).get("count") or 0,
+                    "package": (d.get("servicePackageVo") or {}).get("count") or 0,
+                }
+            _META_CACHE["unread_t"] = now
+        except Exception:
+            _META_CACHE["unread_t"] = now
+    if isinstance(_META_CACHE["unread"], dict):
+        out["unread"] = _META_CACHE["unread"]
+        out["unread_total"] = sum(int(x or 0) for x in _META_CACHE["unread"].values())
+    if (now - _META_CACHE["notice_cfg_t"]) > 3600:
+        try:
+            d = _signed_get(f"/user/device/manage/terminalNoticeConfig/{vid}")
+            if isinstance(d, dict):
+                keep = ("lowVoltage", "forgetToLock", "illegalOpened", "illegalStartup",
+                        "vehicleImmobilizer", "enableVehicleAnomalyWarning",
+                        "enableBatteryAnomalyWarning", "enableGps", "enableLocationRail",
+                        "remoteStartup")
+                _META_CACHE["notice_cfg"] = {k: bool(d.get(k)) for k in keep if k in d}
+            _META_CACHE["notice_cfg_t"] = now
+        except Exception:
+            _META_CACHE["notice_cfg_t"] = now
+    out["alerts"] = _META_CACHE["notice_cfg"]
+    if (now - _META_CACHE["terminal_t"]) > 3600:
+        try:
+            d = _signed_get(f"/user/vehicle/terminal/{vid}")
+            if isinstance(d, str):
+                d = json.loads(d)
+            if isinstance(d, dict):
+                _META_CACHE["terminal"] = d
+            _META_CACHE["terminal_t"] = now
+        except Exception:
+            _META_CACHE["terminal_t"] = now
+    if isinstance(_META_CACHE["terminal"], dict):
+        out["maintenance_mode"] = bool(_META_CACHE["terminal"].get("maintenanceMode"))
+    return out
+
+def _is_hev(data):
+    """True for non-plug-in Full Hybrids (e.g. Tiggo Cross CSH)."""
+    pt = str(_creds().get("powertrain") or KNOWN.get("powertrain") or "auto").lower()
+    if pt == "hev":
+        return True
+    if pt in ("bev", "phev", "ice"):
+        return False
+    try:
+        v = _vehicle_raw() if _VEH_CACHE["v"] is not None else {}
+        cfg = v.get("vehicleControlConfig")
+        if isinstance(cfg, str):
+            cfg = json.loads(cfg or "{}")
+        if isinstance(cfg, dict):
+            if cfg.get("fuelConsumption") and not cfg.get("powerConsumption") and not cfg.get("ScheduledCharging"):
+                return any((d2.get("battery") or 0) > 0 for _t, _d, d2 in (data or []))
+    except Exception:
+        pass
+    return False
+
+def _list_refuels(conn=None):
+    own = conn is None
+    if own:
+        if not os.path.exists(DB):
+            return []
+        conn = db_connect()
+    try:
+        conn.executescript(REFUELS_SCHEMA)
+        rows = conn.execute(
+            "SELECT id, ts, odometer, liters, price_per_l, total_cost, full_tank, "
+            "fuel_pct_before, fuel_pct_after, note FROM refuels ORDER BY ts DESC, id DESC"
+        ).fetchall()
+    except Exception:
+        return []
+    finally:
+        if own:
+            conn.close()
+    return [{"id": r[0], "ts": r[1],
+             "dt": time.strftime("%Y-%m-%d %H:%M", time.localtime(r[1])),
+             "odometer": r[2], "liters": round(r[3], 2),
+             "price_per_l": r[4], "total_cost": round(r[5]) if r[5] is not None else None,
+             "full_tank": bool(r[6]), "fuel_pct_before": r[7], "fuel_pct_after": r[8],
+             "note": r[9] or ""} for r in rows]
+
+def _hev_fuel_analytics(data, dec, refuels, tank_liters, petrol_price):
+    """Compute HEV fuel state, all-time km/L (pump > telemetry > implied), auto-detected refuels,
+    HV battery SoC band, and per-day fuel usage."""
+    pct = dec.get("fuel_pct")
+    rng = dec.get("headline_range_km") if dec.get("headline_range_km") is not None else dec.get("range_km")
+    liters_est = round(tank_liters * pct / 100.0, 1) if pct is not None else None
+    liters_to_full = round(max(0.0, tank_liters * (100 - pct) / 100.0), 1) if pct is not None else None
+    fill_cost_est = round(liters_to_full * petrol_price) if liters_to_full is not None else None
+    est_full_range_km = round(rng / (pct / 100.0)) if (rng and pct and pct >= 5) else None
+    implied_kml = round(est_full_range_km / tank_liters, 1) if (est_full_range_km and tank_liters > 0) else None
+
+    # 1. Exact pump-based all-time km/L from logged full-tank refuels (chronological)
+    fulls = sorted([r for r in refuels if r.get("full_tank") and r.get("odometer") is not None],
+                   key=lambda r: (r["odometer"], r["ts"]))
+    pump_km = pump_liters = pump_cost = 0.0
+    pump_intervals = {}
+    if len(fulls) >= 2:
+        start_o = fulls[0]["odometer"]
+        end_o = fulls[-1]["odometer"]
+        if end_o > start_o:
+            pump_km = float(end_o - start_o)
+            # sum every refuel strictly after the first full-tank baseline up to the last full tank
+            in_span = [r for r in refuels if r.get("odometer") is not None and start_o < r["odometer"] <= end_o]
+            pump_liters = sum(float(r["liters"] or 0) for r in in_span)
+            pump_cost = sum(float(r["total_cost"] or 0) for r in in_span)
+        # per-tank km/L for each full-tank entry after the previous one
+        for prev_f, cur_f in zip(fulls, fulls[1:]):
+            dkm = cur_f["odometer"] - prev_f["odometer"]
+            if dkm <= 0:
+                continue
+            mid = [r for r in refuels if r.get("odometer") is not None and prev_f["odometer"] < r["odometer"] <= cur_f["odometer"]]
+            lit = sum(float(r["liters"] or 0) for r in mid)
+            if lit > 0:
+                pump_intervals[cur_f["id"]] = {"km": dkm, "liters": round(lit, 2), "kml": round(dkm / lit, 2),
+                                               "l_100": round(lit / dkm * 100, 2)}
+    pump_kml = round(pump_km / pump_liters, 2) if (pump_km >= 10 and pump_liters > 0.5) else None
+    for r in refuels:
+        if r["id"] in pump_intervals:
+            r["tank_stats"] = pump_intervals[r["id"]]
+
+    # 2. Automatic telemetry-based cumulative km/L + recent 7-day km/L + auto-detected refuels
+    tel_km = tel_liters = 0.0
+    rec_km = rec_liters = 0.0
+    now_ts = time.time()
+    auto_refuels = []
+    fuel_day = {}
+    km_day_tel = {}
+    for (t0, dt0, d0), (t1, dt1, d1) in zip(data, data[1:]):
+        o0, o1 = d0.get("odometer"), d1.get("odometer")
+        f0, f1 = d0.get("fuel_pct"), d1.get("fuel_pct")
+        if f0 is not None and f1 is not None and f1 - f0 >= 10:
+            est_l = round((f1 - f0) / 100.0 * tank_liters, 1)
+            auto_refuels.append({"ts": t1, "dt": dt1, "pct0": f0, "pct1": f1,
+                                 "liters_est": est_l, "odometer": o1})
+            continue
+        if o0 is None or o1 is None or o1 <= o0:
+            continue
+        dkm = o1 - o0
+        if dkm > 1500:  # bogus odometer jump guard
+            continue
+        if f0 is not None and f1 is not None and f0 > f1:
+            dl = (f0 - f1) / 100.0 * tank_liters
+            if dl > 0 and 6.0 <= (dkm / dl) <= 35.0:
+                tel_km += dkm
+                tel_liters += dl
+                if now_ts - t1 <= 7 * 86400:
+                    rec_km += dkm
+                    rec_liters += dl
+                k = time.strftime("%Y-%m-%d", time.localtime(t1))
+                fuel_day[k] = fuel_day.get(k, 0.0) + dl
+                km_day_tel[k] = km_day_tel.get(k, 0) + dkm
+    tel_kml = round(tel_km / tel_liters, 2) if (tel_km >= 5 and tel_liters >= 0.5) else None
+    rec_kml = round(rec_km / rec_liters, 2) if (rec_km >= 10 and rec_liters >= 0.5) else None
+
+    if tel_kml is not None:
+        all_kml, all_source, all_km, all_lit = tel_kml, "telemetry", round(tel_km), round(tel_liters, 1)
+    else:
+        all_kml, all_source, all_km, all_lit = implied_kml, "implied", 0, 0.0
+    all_l100 = round(100.0 / all_kml, 2) if (all_kml and all_kml > 0) else None
+
+    # Dynamic range from real learned usage (prefers recent 7-day pace, falls back to all-time telemetry)
+    dyn_kml = rec_kml if rec_kml is not None else tel_kml
+    dyn_source = "7d" if rec_kml is not None else ("all_time" if tel_kml is not None else None)
+    dyn_range_km = round(liters_est * dyn_kml) if (dyn_kml and liters_est is not None) else None
+    dyn_full_range_km = round(tank_liters * dyn_kml) if dyn_kml else None
+    dyn_delta_km = (dyn_range_km - rng) if (dyn_range_km is not None and rng is not None) else None
+
+    # 3. HV battery SoC band (b[28])
+    now = time.time()
+    hv_all = [d2.get("battery") for _t, _d, d2 in data if d2.get("battery") is not None]
+    hv_7d = [d2.get("battery") for t2, _d, d2 in data if d2.get("battery") is not None and now - t2 <= 7 * 86400]
+    hv_src = hv_7d or hv_all
+    hv_stats = ({
+        "min": min(hv_src), "max": max(hv_src),
+        "avg": round(sum(hv_src) / len(hv_src)),
+        "samples": len(hv_src), "window_days": 7 if hv_7d else None,
+        "all_min": min(hv_all), "all_max": max(hv_all),
+    } if hv_src else None)
+
+    fuel_block = {
+        "pct": pct, "l_100": dec.get("fuel_l_100"), "range_km": rng,
+        "total_range_km": rng,  # HEV: never double-count b[29:31] + b[70:72]
+        "tank_liters": tank_liters,
+        "liters_est": liters_est,
+        "liters_to_full": liters_to_full,
+        "fill_cost_est": fill_cost_est,
+        "est_full_range_km": est_full_range_km,
+        "implied_kml": implied_kml,
+        "pump_kml": pump_kml, "pump_km": round(pump_km), "pump_liters": round(pump_liters, 1),
+        "pump_cost": round(pump_cost),
+        "telemetry_kml": tel_kml, "telemetry_km": round(tel_km), "telemetry_liters": round(tel_liters, 1),
+        "all_time_kml": all_kml, "all_time_l_100": all_l100,
+        "all_time_km": all_km, "all_time_liters": all_lit,
+        "all_time_source": all_source,
+        "recent_kml": rec_kml,
+        "dynamic_kml": dyn_kml,
+        "dynamic_source": dyn_source,
+        "dynamic_range_km": dyn_range_km,
+        "dynamic_full_range_km": dyn_full_range_km,
+        "dynamic_delta_km": dyn_delta_km,
+        "auto_refuels": auto_refuels[::-1][:20],
+        "refuel_count": len(refuels),
+    }
+    return fuel_block, hv_stats, fuel_day, km_day_tel
+
+def _annotate_trips_fuel(trips, data, tank_liters):
+    """Attach per-trip km/L from b[53] (fuel_l_100) when available, else tank-% estimate on
+    trips with >= 25 km or >= 3% fuel drop."""
+    if not trips or not data:
+        return trips
+    for t in trips:
+        t0, t1, km = t.get("start_ts"), t.get("end_ts"), t.get("km") or 0
+        if not t0 or not t1 or km <= 0:
+            continue
+        seg = [d2 for ts2, _dt, d2 in data if t0 <= ts2 <= t1]
+        if not seg:
+            continue
+        l100s = [d2["fuel_l_100"] for d2 in seg if (d2.get("fuel_l_100") or 0) > 0]
+        if l100s:
+            avg_l100 = round(sum(l100s) / len(l100s), 1)
+            t["l_100"] = avg_l100
+            t["kml"] = round(100.0 / avg_l100, 1) if avg_l100 > 0 else None
+            t["fuel_l"] = round(km * avg_l100 / 100.0, 2)
+            t["kml_source"] = "car"
+            continue
+        fp = [d2["fuel_pct"] for d2 in seg if d2.get("fuel_pct") is not None]
+        if len(fp) >= 2 and (fp[0] - fp[-1]) > 0 and (km >= 25 or (fp[0] - fp[-1]) >= 3):
+            dl = (fp[0] - fp[-1]) / 100.0 * tank_liters
+            kml = km / dl if dl > 0 else 0
+            if 6.0 <= kml <= 35.0:
+                t["fuel_l"] = round(dl, 2)
+                t["kml"] = round(kml, 1)
+                t["l_100"] = round(100.0 / kml, 1)
+                t["kml_source"] = "est"
+    return trips
 
 def control_caps():
     """What THIS car can be told to do, straight from CarLinko's vehicleControlConfig -- so the
@@ -1219,7 +1559,25 @@ def volt12_history(data, days=30):
     return out
 
 def insights(out):
-    """Actionable read-only insights from the data: running cost, charge forecast, real range."""
+    """Actionable read-only insights from the data: running cost, range forecast."""
+    if out.get("hev"):
+        f = out.get("fuel") or {}
+        price = _petrol_price()
+        kml = f.get("all_time_kml") or f.get("implied_kml")
+        rpkm = (price / kml) if (kml and kml > 0) else None
+        hist = out.get("history") or []
+        avg_daily = (sum(h["km"] for h in hist) / len(hist)) if hist else 0.0
+        rng = f.get("range_km") if f.get("range_km") is not None else out.get("range_km")
+        return {
+            "kml": kml,
+            "kml_source": f.get("all_time_source"),
+            "rp_per_km": _m(rpkm) if rpkm is not None else None,
+            "avg_daily_km": round(avg_daily),
+            "month_cost_est": round(avg_daily * 30 * rpkm) if rpkm is not None else 0,
+            "days_to_refuel": round(rng / avg_daily, 1) if (rng and avg_daily > 0.5) else None,
+            "est_full_tank_km": f.get("est_full_range_km"),
+            "fill_cost_est": f.get("fill_cost_est"),
+        }
     ins = {}
     cons = (out["energy"].get("consumption") or out["energy"].get("week_consumption") or WLTP_KWH_100)
     ins["consumption"] = cons
@@ -1430,12 +1788,17 @@ def summary():
     """
     out = _summary()
     out["api_version"] = API_VERSION
+    out["read_only"] = _read_only()
     if not DEMO:
         try:
             import auth
             out["login_guard"] = auth.login_status()           # None = fine; else why updates stopped
         except Exception:
             out["login_guard"] = None
+        try:
+            out["vehicle_meta"] = _vehicle_meta()
+        except Exception:
+            out["vehicle_meta"] = None
     return out
 
 
@@ -1489,19 +1852,25 @@ def _summary():
                windshield_heat=dec.get("windshield_heat"), air_purifier=dec.get("air_purifier"))
     out["age_min"] = round((time.time() - ts) / 60, 1)
     out["online"] = out["age_min"] is not None and out["age_min"] < 40
-    # Fuel side of a PHEV. Decided over the whole window, not the latest frame, so a car sitting at
-    # an empty tank still counts as a PHEV. A BEV reports 0 for both bytes forever and stays "bev",
+    hev = _is_hev(data)
+    out["hev"] = hev
+    out["tank_liters"] = _tank_liters()
+    out["petrol_price"] = _petrol_price()
+    out["service_reminder"] = _service_reminder()
+    # Fuel side of a PHEV/HEV. Decided over the whole window, not the latest frame, so a car sitting at
+    # an empty tank still counts. A BEV reports 0 for both bytes forever and stays "bev",
     # which keeps the fuel UI off every existing install.
-    phev = POWERTRAIN == "phev" or (POWERTRAIN == "auto" and
+    phev = hev or POWERTRAIN == "phev" or (POWERTRAIN == "auto" and
            any(d2.get("fuel_pct") or d2.get("fuel_l_100") for _t, _d, d2 in data))
     out["powertrain"] = "phev" if phev else "bev"
     if phev:
         fr, ev = dec.get("headline_range_km"), out.get("range_km")
+        # On a non-plug-in HEV (e.g. Tiggo Cross CSH), b[29:31] and b[70:72] carry the same
+        # fuel/total range, so summing them doubles the reading. Only sum when they differ.
+        total_range = (fr if (hev or (ev is not None and fr is not None and ev == fr))
+                       else (ev + fr) if (ev is not None and fr is not None) else None)
         out["fuel"] = {"pct": dec.get("fuel_pct"), "l_100": dec.get("fuel_l_100"), "range_km": fr,
-                       # The combined figure is not transmitted: the app's own total is exactly
-                       # EV + fuel on every capture (742 = 90 + 652, 687 = 38 + 649), so we compute
-                       # it and the UI labels it as computed rather than read from the car.
-                       "total_range_km": (ev + fr) if (ev is not None and fr is not None) else None}
+                       "total_range_km": total_range}
     # reliable "moving now": latest odometer rose vs the prior fresh frame (speed byte is garbage)
     if len(data) >= 2:
         (tsa, _, da), (tsb, _, db) = data[-2], data[-1]
@@ -1625,6 +1994,24 @@ def _summary():
         r = min(rest7)
         out["volt12_rest7d"] = r
         out["volt12_status"] = "critical" if r < 12.0 else ("low" if r < 12.5 else "ok")
+    if hev:
+        refuels = _list_refuels()
+        fuel_block, hv_stats, _fuel_day, _km_day_tel = _hev_fuel_analytics(
+            data, dec, refuels, out["tank_liters"], out["petrol_price"])
+        out["fuel"] = fuel_block
+        out["hv_stats"] = hv_stats
+        out["trips"] = _annotate_trips_fuel(out.get("trips") or [], data, out["tank_liters"])
+        out["outings"] = _annotate_trips_fuel(out.get("outings") or [], data, out["tank_liters"])
+        # Suppress EV-only blocks that are misleading on a non-plug-in HEV
+        out["battery_care"] = None
+        out["charging"] = None
+        out["charges"] = None
+        out["wltp_kwh_100"] = None
+        out["energy"] = {"today_kwh": None, "consumption": None, "rating": None, "week_consumption": None}
+        if isinstance(out.get("health"), dict):
+            out["health"] = {"usable_kwh": out["health"].get("usable_kwh")}
+        out["insights"] = insights(out)
+        return out
     out["insights"] = insights(out)
     lf = out.get("lifetime") or {}                     # saved-vs-petrol over distance actually driven
     rpkm_l = out["insights"].get("rp_per_km")
@@ -1668,6 +2055,14 @@ def month_history(month):
     if not data:
         return empty
     resync_skip = _resync_skip()
+    hev = _is_hev(data)
+    tank_l = _tank_liters()
+    ref_day = {}
+    if hev:
+        for rf in _list_refuels():
+            if t0 <= rf["ts"] < t1:
+                rk = time.strftime("%Y-%m-%d", time.localtime(rf["ts"]))
+                ref_day.setdefault(rk, []).append(rf)
     trips = build_trips(data, resync_skip)
     kwh_day = day_energy(data, resync_skip)
     regen_day = day_regen(data, resync_skip)          # SoC rises: nets out against the drops
@@ -1677,9 +2072,25 @@ def month_history(month):
         k = time.strftime("%Y-%m-%d", time.localtime(t["start_ts"]))
         km_day[k] = km_day.get(k, 0) + t["km"]
     trips_day = {}                                      # day -> outings (fold_outings), oldest first
-    for o in fold_outings(trips):
+    outs_all = _annotate_trips_fuel(fold_outings(trips), data, tank_l) if hev else fold_outings(trips)
+    for o in outs_all:
         k = time.strftime("%Y-%m-%d", time.localtime(o["start_ts"]))
-        trips_day.setdefault(k, []).append({x: o[x] for x in ("from", "to", "km", "min")})
+        row_keys = ("from", "to", "km", "min", "kml", "fuel_l", "kml_source") if hev else ("from", "to", "km", "min")
+        trips_day.setdefault(k, []).append({x: o[x] for x in row_keys if x in o})
+    fuel_day = {}
+    km_day_tel = {}
+    if hev:
+        for (_t0, _dt0, d0), (t1_, _dt1, d1) in zip(data, data[1:]):
+            o0, o1 = d0.get("odometer"), d1.get("odometer")
+            f0, f1 = d0.get("fuel_pct"), d1.get("fuel_pct")
+            if o0 is None or o1 is None or o1 <= o0 or (o1 - o0) > 1500:
+                continue
+            if f0 is not None and f1 is not None and f0 > f1 and (f1 - f0) > -100:
+                dl = (f0 - f1) / 100.0 * tank_l
+                if dl > 0 and 6.0 <= ((o1 - o0) / dl) <= 35.0:
+                    dk = time.strftime("%Y-%m-%d", time.localtime(t1_))
+                    fuel_day[dk] = fuel_day.get(dk, 0.0) + dl
+                    km_day_tel[dk] = km_day_tel.get(dk, 0) + (o1 - o0)
     fr = [(ts, d2.get("battery"), d2.get("odometer")) for ts, dt2, d2 in data
           if d2.get("battery") is not None and d2.get("odometer") is not None]
     sess = build_sessions(fr, t1)
@@ -1705,17 +2116,25 @@ def month_history(month):
         c = chg.get(k)
         r = regen_day.get(k, 0.0)
         rk = regen_kw.get(k, 0.0)
+        fl = fuel_day.get(k, 0.0)
+        fk = km_day_tel.get(k, 0)
+        rfs = ref_day.get(k, [])
         days.append({"d": day, "km": km, "kwh": round(max(0.0, u - r), 1),
                      "eff": net_eff(u, r, km, eff), "kwh_hu": round(u, 1), "eff_hu": eff,
                      "regen": round(rk, 1),
                      "chg_kwh": round(c["kwh"], 1) if c else 0,
                      "chg_cost": round(c["cost"]) if c else 0,
+                     "fuel_l": round(fl, 2) if fl > 0 else 0,
+                     "kml": round(fk / fl, 1) if (fl >= 0.5 and fk >= 5) else None,
+                     "refuels": rfs,
                      "trips": trips_day.get(k, []),
                      "charges": c["list"] if c else []})
     # month efficiency only over days that pass the same gate, so one bad day cannot skew it
     ok = [x for x in days if x["eff_hu"] is not None]
     ok_km = sum(x["km"] for x in ok)
-    return {"month": f"{y:04d}-{m:02d}", "days": days,
+    tot_fl = sum(fuel_day.values())
+    tot_fk = sum(km_day_tel.values())
+    return {"month": f"{y:04d}-{m:02d}", "days": days, "hev": hev,
             "totals": {"km": sum(x["km"] for x in days),
                        "kwh": round(sum(x["kwh"] for x in days), 1),
                        "chg_kwh": round(sum(x["chg_kwh"] for x in days), 1),
@@ -1723,6 +2142,11 @@ def month_history(month):
                        "days_driven": sum(1 for x in days if x["km"] > 0),
                        "trips": sum(len(x["trips"]) for x in days),
                        "charges": sum(len(x["charges"]) for x in days),
+                       "fuel_l": round(tot_fl, 1) if tot_fl > 0 else 0,
+                       "kml": round(tot_fk / tot_fl, 1) if (tot_fl >= 0.5 and tot_fk >= 5) else None,
+                       "refuels": sum(len(x["refuels"]) for x in days),
+                       "refuel_l": round(sum(rf["liters"] for x in days for rf in x["refuels"]), 1),
+                       "refuel_cost": round(sum((rf.get("total_cost") or 0) for x in days for rf in x["refuels"])),
                        "kwh_hu": round(sum(x["kwh_hu"] for x in days), 1),
                        "eff": round(sum(x["kwh"] for x in ok) / ok_km * 100, 1)
                               if ok_km and sum(x["kwh"] for x in ok) > 0 else None,
@@ -2464,6 +2888,22 @@ class H(BaseHTTPRequestHandler):
                 _trip_cache["trip:" + qs] = (time.time(), plan)
             self._send(200, json.dumps(plan).encode(), "application/json")
             return
+        if path == "/api/refuels":
+            if not self._authed():
+                self._send(401, b'{"error":"auth"}', "application/json"); return
+            if DEMO:
+                self._send(200, json.dumps({"refuels": []}).encode(), "application/json"); return
+            refuels = _list_refuels()
+            # annotate tank_stats
+            conn = db_connect()
+            try:
+                data = telemetry(conn)
+            finally:
+                conn.close()
+            dec = data[-1][2] if data else {}
+            fb, _hv, _fd, _kd = _hev_fuel_analytics(data, dec, refuels, _tank_liters(), _petrol_price())
+            self._send(200, json.dumps({"refuels": refuels, "summary": fb}).encode(), "application/json")
+            return
         if path == "/api/history":                     # monthly calendar view: per-day km/kWh/charging
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
             q = urllib.parse.parse_qs(qs)
@@ -2559,6 +2999,8 @@ class H(BaseHTTPRequestHandler):
                        "application/json")
             return
         if path == "/api/forcerefresh":                # poke the car with the benign init (0x77) so it
+            if _read_only():
+                self._send(403, json.dumps({"ok": False, "error": "read-only mode enabled"}).encode(), "application/json"); return
             if not self._authed():                     # reports now; the client then re-reads the DB.
                 self._send(401, b'{"ok":false,"error":"auth"}', "application/json"); return
             try:
@@ -2571,6 +3013,8 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, json.dumps({"ok": False, "error": str(e)[:160]}).encode(), "application/json")
             return
         if path == "/api/control":                     # fire a remote-control opcode at the car
+            if _read_only():
+                self._send(403, json.dumps({"ok": False, "error": "read-only mode enabled"}).encode(), "application/json"); return
             if not self._authed():
                 self._send(401, b'{"ok":false,"error":"auth"}', "application/json"); return
             try:
@@ -2651,28 +3095,58 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, json.dumps({"ok": False, "error": str(e)[:160]}).encode(),
                            "application/json")
             return
+        if path == "/api/refuels":
+            if not self._authed():
+                self._send(401, b'{"ok":false,"error":"auth"}', "application/json"); return
+            if DEMO:
+                self._send(400, b'{"ok":false,"error":"not available in demo"}', "application/json"); return
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n).decode() or "{}")
+                liters = float(body.get("liters") or 0)
+                if not (0 < liters <= 200):
+                    self._send(400, json.dumps({"ok": False, "error": "liters must be between 0 and 200"}).encode(),
+                               "application/json"); return
+                ts_val = int(body.get("ts") or time.time())
+                odo = body.get("odometer")
+                odo = int(odo) if odo not in (None, "") else None
+                ppl = body.get("price_per_l")
+                ppl = float(ppl) if ppl not in (None, "") else _petrol_price()
+                total = float(body["total_cost"]) if body.get("total_cost") not in (None, "") else round(liters * ppl)
+                full_tank = 1 if body.get("full_tank", True) else 0
+                pct_b = int(body["fuel_pct_before"]) if body.get("fuel_pct_before") not in (None, "") else None
+                pct_a = int(body["fuel_pct_after"]) if body.get("fuel_pct_after") not in (None, "") else None
+                note = str(body.get("note") or "")[:120]
+                conn = db_connect()
+                try:
+                    conn.executescript(REFUELS_SCHEMA)
+                    cur = conn.execute(
+                        "INSERT INTO refuels(ts, odometer, liters, price_per_l, total_cost, full_tank, "
+                        "fuel_pct_before, fuel_pct_after, note) VALUES (?,?,?,?,?,?,?,?,?)",
+                        (ts_val, odo, liters, ppl, total, full_tank, pct_b, pct_a, note)
+                    )
+                    conn.commit()
+                    rid = cur.lastrowid
+                finally:
+                    conn.close()
+                self._send(200, json.dumps({"ok": True, "id": rid}).encode(), "application/json")
+            except Exception as e:
+                self._send(400, json.dumps({"ok": False, "error": str(e)[:160]}).encode(), "application/json")
+            return
         if path == "/api/config":                      # dashboard settings persisted in creds.json
             if not self._authed():
                 self._send(401, b'{"ok":false,"error":"auth"}', "application/json"); return
             try:
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n).decode() or "{}")
-                # Every key is optional, but at least one has to be present: an empty POST that
-                # answered ok:true is how a client ends up believing a setting was saved when the
-                # server never understood the field (see the app's car-photo capability probe).
                 if not isinstance(body, dict):
                     body = {}
-                fields = ("resync_km", "car_image")
+                fields = ("resync_km", "car_image", "petrol_price", "tank_liters", "service_reminder")
                 known = [k for k in fields if k in body]
                 if not known:
                     self._send(200, json.dumps({"ok": False,
                                                 "error": "nothing to set"}).encode(),
                                "application/json"); return
-                # A key we do not recognise is named back rather than dropped in silence: a POST
-                # of one good field and one typo would otherwise answer ok:true having saved half
-                # of what was asked, which is the same lie as the empty success above. Naming it
-                # keeps a newer client working against an older server -- it gets its answer and
-                # a list of what this build did not understand.
                 ignored = [k for k in body if k not in fields]
                 if "resync_km" in body and body["resync_km"] not in ("skip", "count"):
                     self._send(200, json.dumps({"ok": False,
@@ -2685,6 +3159,26 @@ class H(BaseHTTPRequestHandler):
                     c = {}
                 if "resync_km" in body:
                     c["resync_km"] = body["resync_km"]
+                if "petrol_price" in body:
+                    pp = float(body["petrol_price"])
+                    if not (0 < pp <= 1000000):
+                        self._send(200, json.dumps({"ok": False, "error": "invalid petrol_price"}).encode(),
+                                   "application/json"); return
+                    c["petrol_price"] = round(pp) if pp >= 100 else round(pp, 2)
+                if "tank_liters" in body:
+                    tl = float(body["tank_liters"])
+                    if not (5 <= tl <= 200):
+                        self._send(200, json.dumps({"ok": False, "error": "tank_liters must be 5..200"}).encode(),
+                                   "application/json"); return
+                    c["tank_liters"] = round(tl, 1)
+                if "service_reminder" in body and isinstance(body["service_reminder"], dict):
+                    sr = body["service_reminder"]
+                    nkm = sr.get("next_km")
+                    c["service_reminder"] = {
+                        "next_km": int(nkm) if nkm not in (None, "") else None,
+                        "next_date": str(sr.get("next_date") or "")[:20],
+                        "note": str(sr.get("note") or "")[:120],
+                    }
                 if "car_image" in body:                # URL to your own picture; "" clears it and
                     img = str(body["car_image"] or "").strip()   # falls back to CarLinko's render
                     if img and not (img.startswith("http://") or img.startswith("https://")
@@ -2701,25 +3195,55 @@ class H(BaseHTTPRequestHandler):
                 json.dump(c, open(cpath, "w"), indent=2)
                 try: os.chmod(cpath, 0o600)
                 except Exception: pass
-                self._send(200, json.dumps({"ok": True, "resync_km": c.get("resync_km", "skip"),
-                                            "car_image": c.get("car_image", ""),
-                                            "ignored": ignored}).encode(),
-                           "application/json")
+                self._send(200, json.dumps({
+                    "ok": True,
+                    "resync_km": c.get("resync_km", "skip"),
+                    "car_image": c.get("car_image", ""),
+                    "petrol_price": c.get("petrol_price", _petrol_price()),
+                    "tank_liters": c.get("tank_liters", _tank_liters()),
+                    "service_reminder": c.get("service_reminder", _service_reminder()),
+                    "ignored": ignored,
+                }).encode(), "application/json")
             except Exception as e:
                 self._send(200, json.dumps({"ok": False, "error": str(e)[:120]}).encode(),
                            "application/json")
             return
         self._send(404, b"not found", "text/plain")
 
+    def do_DELETE(self):
+        path = self.path.split("?")[0]
+        if path == "/api/refuels":
+            if not self._authed():
+                self._send(401, b'{"ok":false,"error":"auth"}', "application/json"); return
+            if DEMO:
+                self._send(400, b'{"ok":false,"error":"not available in demo"}', "application/json"); return
+            q = urllib.parse.parse_qs(self.path.partition("?")[2])
+            try:
+                rid = int((q.get("id") or ["0"])[0])
+            except ValueError:
+                self._send(400, b'{"ok":false,"error":"invalid id"}', "application/json"); return
+            conn = db_connect()
+            try:
+                conn.executescript(REFUELS_SCHEMA)
+                cur = conn.execute("DELETE FROM refuels WHERE id = ?", (rid,))
+                conn.commit()
+                deleted = cur.rowcount
+            finally:
+                conn.close()
+            self._send(200, json.dumps({"ok": deleted > 0, "deleted": deleted}).encode(), "application/json")
+            return
+        self._send(404, b"not found", "text/plain")
+
 def main():
     ports = [a for a in sys.argv[1:] if a.isdigit()]       # ignore flags like --demo
     port = int(ports[0]) if ports else 8088
+    host = os.environ.get("OPENLINKO_BIND") or _creds().get("bind") or "0.0.0.0"
     if DEMO:
-        print(f"CarLinko dashboard (DEMO — fake data) on http://0.0.0.0:{port}")
+        print(f"CarLinko dashboard (DEMO — fake data) on http://{host}:{port}")
     else:
         _ensure_db()                                       # so a brand-new install serves without crashing
-        print(f"CarLinko dashboard on http://0.0.0.0:{port}  (db={os.path.abspath(DB)})")
-    ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()
+        print(f"CarLinko dashboard on http://{host}:{port}  (db={os.path.abspath(DB)}, read_only={_read_only()})")
+    ThreadingHTTPServer((host, port), H).serve_forever()
 
 if __name__ == "__main__":
     main()
