@@ -2526,7 +2526,7 @@ def _invalidate_summary():
     """Force the next /api/summary or /api/stream read to rebuild after config changes."""
     with _stream_cv:
         _stream_state["body"] = None
-        _stream_state["t"] = 0.0
+        _stream_state["built"] = 0.0
 
 def cached_summary():
     """Summary body, rebuilt only when the newest frame changed or the cache is STREAM_FRESH old.

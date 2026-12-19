@@ -1573,7 +1573,7 @@ function renderCards(){
     setClim(acTarget);
   });
   wireClimSlide();
-  $('climPwr').onclick = ev => { ev.stopPropagation(); if(!$('climPwr').classList.contains('busy')) acPower(!S.ac_on, $('climPwr')); };
+  if($('climPwr')) $('climPwr').onclick = ev => { ev.stopPropagation(); if(!$('climPwr').classList.contains('busy')) acPower(!S.ac_on, $('climPwr')); };
   acHint();
 
   // warm any value the poll actually changed; rise once on the first paint only
@@ -2904,6 +2904,7 @@ function renderAcct(){
       const r = await api('api/config', {method: 'POST', headers: {'content-type': 'application/json'},
         body: JSON.stringify({[key]: val})});
       if(r.ok){
+        if(r.units){ S.units = r.units; S.tyre_unit = r.units.tyre; }
         await load();
         renderAll(true);
         renderAcct();
